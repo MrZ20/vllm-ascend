@@ -1,14 +1,20 @@
-Adjudicate the supplied brief and reviewer notes. The manifest is at
-`{{MANIFEST_PATH}}` and the L0 exclusions are at `{{L0_PATH}}`.
+Write the report directly from the brief and reviewer notes. Consult
+`{{MANIFEST_PATH}}` only for missing revision or E2E metadata.
 {{E2E_SCOPE}}
 
+- A confirmed issue must come from a reviewer's Candidate Findings or
+  Cross-boundary Handoff. Cite the reviewer and candidate ID or handoff
+  location. Coverage, dismissed observations and test gaps can qualify or
+  disprove a finding. If there are no candidates or handoffs, write “无”
+  for confirmed issues and finish the report without inspecting source.
 - Group candidates and cross-boundary handoffs by root cause. Check each
   candidate against other reviewers' evidence; a caller guard documented by
   another reviewer can invalidate the candidate. A handoff alone is a lead and
   needs the same evidence as any confirmed finding.
-- Use a targeted source read only to resolve a direct contradiction between
-  notes that their cited evidence cannot settle. Otherwise record unresolved
-  static checks or missing runtime evidence explicitly.
+- Read source only when two different reviewers directly contradict each
+  other on a fact that would change the verdict. Read only the cited lines.
+  If they do not settle the question, record the gap and move on. Do not
+  reopen the full diff or search the repository for additional findings.
 - Assign the final severity by verified impact. Reviewers' proposals and rule
   defaults are advisory. Each MUST-FIX needs a supported trigger, source
   evidence and a clear merge-blocking consequence. Drop disproven candidates

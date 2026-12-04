@@ -1,40 +1,74 @@
 # L2 Model Execution Domain Checklist
 
-Check inheritance across the main worker and V2 model runner, the
-self-contained 310P stack, attention and compilation against the upstream
-vLLM revision used by the plugin.
+Apply these rules to changed inheritance and dispatch boundaries in
+`vllm_ascend/worker/`, `vllm_ascend/_310p/`, `vllm_ascend/attention/` and
+`vllm_ascend/compilation/`. Trace the selected implementation and its callers
+at the reviewed revisions; a similarly named method in another backend does
+not by itself establish that the backend needs a change.
+
+## Inherited interfaces
 
 - `L2-exec#override-contract` [Default: MUST-FIX]
-    - **When**: A worker or runner method changes its signature, return value or call order.
-    - **Check**: Trace callers and applicable overrides in `worker/worker.py`,
-      `worker/v2/model_runner.py`, `_310p/worker_310p.py` and `_310p/worker/v2/model_runner.py`.
-      Include startup and model loading, memory and KV allocation, input and attention preparation,
-      graph capture, execution and sampling as applicable.
-    - **Fail if**: A live Ascend implementation or caller no longer satisfies the upstream contract.
+    - **When**: A worker or model-runner method, its caller, or a shared upstream
+      interface changes its arguments, result, initialization order or state contract.
+    - **Check**: Follow the relevant base method, `super()` calls and selected overrides
+      in `vllm_ascend/worker/worker.py`, `vllm_ascend/worker/v2/model_runner.py`,
+      `vllm_ascend/_310p/worker_310p.py` and `vllm_ascend/_310p/worker/v2/model_runner.py`.
+      Check version guards and inherited behavior
+      before requiring an override update.
+    - **Fail if**: A supported call reaches an incompatible override or consumes a
+      result or state that the override no longer provides. An unchanged subclass
+      that inherits the compatible implementation needs no mechanical edit.
 - `L2-exec#attention-positional` [Default: MUST-FIX]
-    - **When**: Attention backend, metadata builder or implementation parameters change.
-    - **Check**: Match positional arguments in construction and forward calls across affected FA,
-      MLA, SFA, DSA and FlashMLA implementations.
-    - **Fail if**: A supported backend binds the wrong value or cannot be called.
+    - **When**: An attention constructor, metadata-builder interface, `forward`
+      signature or shared attention call site changes.
+    - **Check**: Trace backend selection and the actual positional and keyword
+      arguments through the affected `AttentionBackend`, `AttentionMetadataBuilder`
+      and implementation. Include wrappers and inherited implementations, and compare
+      parameter meaning as well as arity at the applicable upstream revision.
+    - **Fail if**: A reachable backend binds an argument to the wrong parameter,
+      rejects a supported call, or receives incompatible metadata or output storage.
+      Independent backend interfaces and compatible optional arguments are exempt.
+
+## Hardware boundaries
+
 - `L2-exec#310p-parity` [Default: SHOULD-FIX]
-    - **When**: A V2 runner or attention change affects behavior also implemented by the 310P stack.
-    - **Check**: Trace inheritance and 310P's own attention, fused MoE, ops and quantization
-      implementations for that behavior.
-    - **Fail if**: 310P silently diverges for a configuration it supports.
+    - **When**: A shared runner, attention or cache behavior changes and the 310P
+      stack inherits or separately implements the affected behavior.
+    - **Check**: Compare the shared path with the selected `_310p/` runner and
+      attention implementation, including its own operators and quantization.
+      Establish which behavior is supported on both paths and whether inheritance
+      already supplies the fix.
+    - **Fail if**: A concrete shared contract or fix is lost in the 310P override,
+      leaving an affected supported case inconsistent. Intentional hardware-specific
+      behavior and features explicitly unsupported on 310P do not require parity.
 - `L2-exec#hardware-profile` [Default: SHOULD-FIX]
-    - **When**: A change adds device-specific selection for A2, A3, A5 or 310P.
-    - **Check**: Compare the branch with HardwareProfile and HardwareCapability in
-      `device/hardware_profile.py`.
-    - **Fail if**: A new call-site chip check duplicates capability policy that belongs in the
-      hardware profile.
+    - **When**: Shared execution code adds hardware-dependent dispatch or changes a
+      hardware capability, policy or implementation family.
+    - **Check**: Resolve the semantic contract in `vllm_ascend/device/hardware_profile.py`
+      and its consumers. A capability establishes only its documented contract;
+      model, dtype, shape, configuration and runtime preconditions still apply.
+    - **Fail if**: Shared business logic bypasses the profile contract with a new
+      device-name check, or routes a configuration to behavior outside the selected
+      profile's contract. Hardware detection inside the device package and documented fallback
+      or rejection paths are valid.
 - `L2-exec#310p-containment` [Default: SHOULD-FIX]
-    - **When**: A change introduces 310P-specific execution logic.
-    - **Check**: Locate the applicable override in `vllm_ascend/_310p/` and review the rationale for
-      a branch elsewhere.
-    - **Fail if**: Shared code gains an unjustified 310P-specific path.
-- `L2-exec#model-runner-justified` [Default: SHOULD-FIX]
-    - **When**: A change introduces new model runner behavior.
-    - **Check**: Identify the upstream or plugin extension point considered, the reason a runner
-      change is necessary, and the NPU performance and model compatibility implications.
-    - **Fail if**: The change duplicates an applicable extension point or its rationale leaves the
-      affected execution or compatibility contract unexplained.
+    - **When**: A change introduces a 310P-specific implementation or a new 310P
+      branch outside `vllm_ascend/_310p/`.
+    - **Check**: Distinguish shared selection and interfaces from the 310P algorithm,
+      state and operator implementation. Inspect the existing `_310p/` extension
+      point and the reason the changed behavior must live in common code.
+    - **Fail if**: 310P-only implementation is added to shared execution without a
+      shared-interface requirement, or its state or behavior leaks into another
+      hardware path. Common capability-based dispatch and necessary integration
+      hooks are not containment violations.
+
+## Evidence Interpretation
+
+- Use the local upstream revision recorded for the review. If the required parent
+  implementation is unavailable, record the unresolved interface as a coverage gap;
+  do not infer a signature mismatch from method names or an unrelated revision.
+- Attribute hardware results to their tested tree, upstream revision, backend and
+  configuration. Success on one device or backend does not establish another's
+  behavior. Missing NPU, graph-mode or 310P evidence is a runtime gap, not proof of a
+  defect; a concrete source-level incompatibility can still support a finding.

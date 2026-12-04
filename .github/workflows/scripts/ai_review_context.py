@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 from pathlib import Path
 
+import regex as re
 import tree_sitter_python
 from ai_review import collect_kb_map, git, resolve_domains
 from tree_sitter import Language, Parser
