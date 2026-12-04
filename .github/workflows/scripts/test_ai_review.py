@@ -1080,7 +1080,8 @@ def test_agent_receives_review_context_at_pr_head_and_redacts_output(agent_reque
         assert value in prompt
     assert "L0/general.md: general#runtime-crash" in prompt
     assert "prompts/lead.md" not in prompt
-    assert "L2-ci#known-flaky" not in prompt
+    assert "L2-ci#known-flaky" in prompt
+    assert "A familiar test name alone does not establish flakiness." not in prompt
     assert f"> Title: {agent_request['title']}" in prompt
     assert "> ### What this PR does\n>\n> Handles both callers." in prompt
     assert agent_request["diff_stat"] in prompt and "first_change = 1" not in prompt

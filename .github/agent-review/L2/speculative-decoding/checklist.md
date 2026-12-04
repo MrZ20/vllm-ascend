@@ -1,139 +1,161 @@
-# L2 Speculative Decoding Checklist
+# L2 Speculative Decoding Domain Checklist
 
-Apply these checks to changes affecting draft proposal, target verification,
-rejection sampling and their state or parallelism, including shared runner,
-attention, cache and model code that feeds those paths.
+Apply to changed draft proposal, target verification, rejection sampling and
+speculative state, including shared runner, attention, cache and model paths
+that feed them. Trace only supported configurations affected by the change.
+Use the supplied Ascend and upstream revisions; unavailable upstream source
+or runtime evidence belongs in coverage gaps.
 
 ## Dispatch and configuration
 
 - `L2-speculative-decoding#upstream-hook-reuse` [Default: SHOULD-FIX]
-    - **When**: A change introduces a draft wrapper or override.
-    - **Check**: Trace the active hook in the vLLM revision pinned by
-      `.github/vllm-main-verified.commit`. Compare the inputs, outputs and call order of the
-      equivalent Ascend path.
-    - **Fail if**: Proposal, sampling or state handling duplicates a hook that already preserves the
-      needed contract.
+    - **When**: A draft wrapper or override adds proposal, sampling or state handling.
+    - **Check**: Compare the active upstream hook and its Ascend caller at the supplied revision,
+      including required inputs, outputs and call order.
+    - **Fail if**: The replacement skips or changes a required upstream step that the existing
+      hook would preserve. An Ascend-specific adaptation or duplication alone is not a defect.
 - `L2-speculative-decoding#dispatch-eligibility` [Default: MUST-FIX]
-    - **When**: A selector, guard or fallback for a speculator or attention backend changes.
-    - **Check**: Compare base and head for the affected model, hardware, topology and eager/graph
-      mode. Follow serving configuration to dispatch. Check that tests assert the selected path even
-      when both paths produce valid tokens.
-    - **Fail if**: A previously eligible supported configuration unintentionally loses its path or
-      routes to an incompatible implementation.
+    - **When**: Speculator or draft attention selection, a guard or a fallback changes.
+    - **Check**: Follow serving configuration to the selected path and compare base and head for
+      the affected model, hardware, topology and eager or graph mode.
+    - **Fail if**: A supported configuration reaches an incompatible path or unintentionally
+      loses its eligible implementation. Respect explicit support limits and equivalent fallbacks.
 - `L2-speculative-decoding#config-default` [Default: SHOULD-FIX]
-    - **When**: A draft setting or its default changes.
-    - **Check**: Trace omitted and explicit settings from parsing to the active caller. Check
-      documentation and that a default regression test actually omits the setting.
-    - **Fail if**: Existing opt-in behavior or the documented default changes outside the PR's
-      intended contract.
+    - **When**: A speculative setting's default, parsing or consumption changes.
+    - **Check**: Trace both omitted and explicit values to the active caller and compare the
+      documented default and existing opt-in behavior.
+    - **Fail if**: The effective value contradicts the declared contract, or an omitted value
+      unintentionally enables, disables or changes speculative behavior. An intentional default
+      change with consistent callers and documentation is allowed.
 
 ## Draft loading and target interfaces
 
 - `L2-speculative-decoding#draft-weight-loading` [Default: MUST-FIX]
-    - **When**: The draft loader, checkpoint mapping or draft/target weight sharing changes.
-    - **Check**: Trace checkpoint names, aliases, shards, dtype and quantization metadata to the
-      consuming parameter. Verify draft-only processing of shared embeddings or LM heads preserves
-      target weights.
-    - **Fail if**: A supported path loads the wrong weight, omits a required shard or corrupts
-      shared target parameters.
+    - **When**: Draft checkpoint loading, aliases, sharding or shared weights change.
+    - **Check**: Trace required checkpoint names to consumed parameters, including shard layout,
+      dtype and quantization metadata; follow ownership of shared embeddings and LM heads.
+    - **Fail if**: A required draft weight is missing or misbound, its representation is
+      incompatible with the consumer, or draft-only processing corrupts shared target weights.
+      Account for deliberate aliases and transformations already performed by the loader.
 - `L2-speculative-decoding#target-features` [Default: MUST-FIX]
-    - **When**: A draft consumes target hidden states.
-    - **Check**: Verify capture points, layer order, normalization and token rows. Trace producer
-      and consumer stages under pipeline parallelism and feature ordering across chunked prefill
-      steps.
-    - **Fail if**: The draft receives features from the wrong stage, layer, token or representation.
+    - **When**: A draft's target hidden-state capture, assembly or consumption changes.
+    - **Check**: Compare capture layers, order, normalization and token rows with the draft input
+      contract. For supported pipeline or chunked-prefill paths, trace stage transfer and row
+      order across chunks.
+    - **Fail if**: The draft receives missing, stale or misordered target features for a supported
+      request. Do not require features or stages that the selected draft method does not consume.
 - `L2-speculative-decoding#draft-vocabulary` [Default: MUST-FIX]
-    - **When**: Draft logits, candidate selection or draft-to-target token mapping changes.
-    - **Check**: Follow IDs through the LM head, mapping and verification for supported identity and
-      reduced vocabularies. Check the mask on sharding padding.
-    - **Fail if**: An invalid padded ID can be selected or a valid draft token maps to the wrong
-      target token.
+    - **When**: Draft logits, LM heads, token mapping or candidate selection change.
+    - **Check**: Follow token IDs through the draft vocabulary, any draft-to-target map and target
+      verification; inspect padded shard entries and the supported reduced-vocabulary path.
+    - **Fail if**: A reachable candidate is interpreted as the wrong target token or a padded
+      vocabulary entry can be selected. Identity mappings are valid when the vocabularies agree.
 
 ## Verification and state
 
 - `L2-speculative-decoding#verification-state` [Default: MUST-FIX]
-    - **When**: Proposal or verification changes token counts, positions or slot mappings.
-    - **Check**: Trace accepted, replacement and bonus tokens through target verification to the
-      next step for the proper requests. Check committed lengths, slots and padding.
-    - **Fail if**: The next step uses uncommitted state, advances the wrong request or mutates state
-      for a padded slot.
+    - **When**: Proposal, verification or the next-step state update changes.
+    - **Check**: Trace per-request draft counts, positions and slots through accepted tokens,
+      replacement or bonus tokens, and the next scheduled step.
+    - **Fail if**: The next step uses uncommitted lengths or slots, advances the wrong request,
+      or commits rejected or padding tokens. Include the zero-accepted and all-accepted cases
+      where the changed path admits them.
 - `L2-speculative-decoding#sampler-semantics` [Default: MUST-FIX]
-    - **When**: Verification or rejection sampling changes.
-    - **Check**: Compare greedy and probabilistic branches with the reference, including target
-      logits processing, the first rejection, replacement and bonus tokens and emitted logprobs.
-      Check regular target sampling for zero-draft requests in mixed batches.
-    - **Fail if**: The supported sampling path uses the wrong distribution, emits incorrect tokens
-      or logprobs, or mishandles a zero-draft request.
+    - **When**: Verification, rejection sampling or emitted logprobs change.
+    - **Check**: Compare the applicable greedy or probabilistic branch with its reference,
+      including target logits processing, first rejection, replacement and bonus sampling.
+      Trace ordinary target sampling for zero-draft requests in mixed batches.
+    - **Fail if**: The change alters required acceptance or output semantics, reports logprobs for
+      the wrong token, or makes zero-draft requests follow incompatible speculative sampling.
+      Apply only the sampling modes supported by the selected method.
 - `L2-speculative-decoding#verification-budget` [Default: MUST-FIX]
-    - **When**: A change affects dynamic draft length or adaptive verification.
-    - **Check**: Follow per-request counts from scheduling through logit offsets, verification and
-      state updates. Include zero, partial, maximum and mixed budgets.
-    - **Fail if**: A consumer uses scheduled, verified or accepted counts inconsistently for a
-      supported request.
+    - **When**: Dynamic draft lengths, adaptive verification or per-request budgets change.
+    - **Check**: Follow scheduled, verified and accepted counts through logit offsets, sampling
+      and state updates for reachable zero, partial, maximum and mixed budgets.
+    - **Fail if**: A consumer uses the wrong count, verification reads another request's logits,
+      or a length update includes unverified tokens. Different counts are valid when their
+      distinct meanings and conversions agree at each boundary.
 - `L2-speculative-decoding#request-state-isolation` [Default: MUST-FIX]
-    - **When**: Reused buffers or asynchronous updates change.
-    - **Check**: Follow a request through batch reorder, shrinking batches, retirement and slot
-      reuse. Check for in-flight copies to and from the reused storage.
-    - **Fail if**: A fresh request reads stale tokens, lengths or state, or storage is reused while
-      a copy is outstanding.
+    - **When**: Speculative buffers, request indexing or asynchronous state updates change.
+    - **Check**: Follow draft tokens, accepted lengths and cache state through batch reorder,
+      shrinking batches, retirement and slot reuse; inspect copy completion and reuse order.
+    - **Fail if**: A request consumes another request's speculative state or storage is reused
+      before its in-flight update completes. Existing guards or synchronization can establish
+      safe reuse without clearing the entire buffer.
 
 ## Graphs and parallelism
 
 - `L2-speculative-decoding#draft-graph-replay` [Default: MUST-FIX]
-    - **When**: FULL graph capture or replay changes.
-    - **Check**: Trace padded batch shape to the attention builder and kernel; follow updates to
-      per-step metadata such as sequence lengths and slot mappings and to tensor storage addresses.
-    - **Fail if**: Replay observes stale per-step metadata, incompatible shapes or replaced captured
-      storage.
+    - **When**: Draft FULL graph capture, replay or its metadata preparation changes.
+    - **Check**: Trace the effective padded shape into the attention builder and kernel, and
+      compare captured storage with replay updates to sequence lengths and slot mappings.
+    - **Fail if**: A supported replay uses stale metadata, mismatched padded dimensions or
+      replacement storage that the captured graph does not read. Check eager fallback before
+      treating a shape outside capture coverage as a failure.
 - `L2-speculative-decoding#draft-parallelism` [Default: MUST-FIX]
-    - **When**: A layout, rank guard or collective changes.
-    - **Check**: Identify owners and consumers of draft inputs and KV state. Trace token order and
-      per-rank shapes through gathers/scatters. Compare draft placement with existing target
-      parallelism and collective order across all ranks, including padded steps.
-    - **Fail if**: A supported topology loses or misorders data, changes placement outside the
-      intended contract or enters different collectives across participating ranks.
+    - **When**: Draft placement, distributed layout, rank guards or collectives change.
+    - **Check**: Identify draft input and KV owners and output consumers under the supported
+      target topology. Trace token order, per-rank shapes and collective order, including padding.
+    - **Fail if**: A participating rank lacks required data, receives misordered tokens, or enters
+      an incompatible collective sequence. Target parallelism need not equal draft parallelism;
+      preserve the selected draft's actual placement contract.
 
 ## Cache and disaggregated serving
 
 - `L2-speculative-decoding#draft-cache-layout` [Default: MUST-FIX]
-    - **When**: Draft cache allocation or layout changes.
-    - **Check**: Follow a cache group from its specification through allocation, writes and
-      attention reads. Compare page size, block table, slot mapping, strides and valid KV length
-      across users of the same storage.
-    - **Fail if**: A producer and consumer address different locations or disagree on valid
-      contents.
+    - **When**: Draft cache specifications, allocation, layout, writes or reads change.
+    - **Check**: Follow each affected cache group through allocation and attention, comparing page
+      size, block table, slot mapping, strides and valid KV length for shared backing storage.
+    - **Fail if**: A producer and consumer disagree on the location or validity of draft KV.
+      Separate target and draft layouts are valid when their respective metadata stays consistent.
 - `L2-speculative-decoding#prefix-cache-hit` [Default: MUST-FIX]
-    - **When**: Speculative prefix reuse changes.
-    - **Check**: Follow draft state restoration or rebuilding on a hit and positions appended during
-      chunked prefill or decode. Check that warm-path tests actually hit the cache and compare
-      against a cold request.
-    - **Fail if**: Reuse changes output or committed state for an otherwise equivalent request.
+    - **When**: Speculative prefix reuse or the state needed after a hit changes.
+    - **Check**: Trace which draft state is restored or rebuilt, then follow appended positions
+      through the affected chunked-prefill or decode path and compare with the cold path.
+    - **Fail if**: A reachable cache hit reuses incompatible draft state, omits required context
+      or appends at the wrong position. A deliberate cold fallback is valid when it preserves
+      the declared behavior.
 - `L2-speculative-decoding#draft-transfer-lifecycle` [Default: MUST-FIX]
-    - **When**: A change affects disaggregated prefill/decode or draft context transfer.
-    - **Check**: Trace readiness of target KV and draft context. Follow failures and cancellations
-      across ranks, outstanding writes to destination buffers and late completions after slot reuse.
-    - **Fail if**: Decode starts before its inputs are ready, buffers are reclaimed early or a stale
-      completion updates a replacement request.
+    - **When**: Disaggregated serving changes draft context transfer or readiness.
+    - **Check**: Follow target KV and required draft context to decode readiness on participating
+      ranks, including failure, cancellation, destination lifetime and completion identity.
+    - **Fail if**: Decode runs before its required context is ready, a transfer outlives its
+      destination, or a stale completion updates a replacement request. No draft transfer is
+      required when the supported decode path reconstructs that context locally.
 
 ## Regression coverage
 
 - `L2-speculative-decoding#regression-assertion` [Default: SHOULD-FIX]
-    - **When**: A test for a speculative path is added, changed or removed.
-    - **Check**: Identify each case's actual production branch and assertion about emitted tokens,
-      accepted counts, committed state or another affected result. Distinguish cases exercising
-      different modes.
-    - **Fail if**: Claimed coverage never checks the changed behavior or removal drops distinct
-      coverage of a supported mode.
+    - **When**: A speculative regression test or parameterized case is added, modified or removed.
+    - **Check**: Trace the production entry point and the assertion on emitted tokens, accepted
+      counts or committed cache state. Identify distinct branches represented by mode cases.
+    - **Fail if**: The claimed regression can remain broken while the changed test passes, a
+      changed case silently stops covering its stated mode, or removing a case drops a distinct
+      supported branch or assertion without equivalent replacement coverage. Equivalent duplicate
+      cases may be consolidated; absent runtime results alone are not a defective test.
 - `L2-speculative-decoding#ci-selection` [Default: SHOULD-FIX]
-    - **When**: A speculative E2E or nightly case is added or moved.
-    - **Check**: Trace workflow selection, test configuration and skip conditions to the executed
-      draft method, graph mode, hardware and rank topology.
-    - **Fail if**: The intended CI job cannot select or exercise the stated combination.
+    - **When**: A speculative E2E or nightly case is added, moved or reconfigured.
+    - **Check**: Follow workflow selection, suite configuration, parameters and skip conditions
+      to the intended draft method, graph mode and hardware or rank topology.
+    - **Fail if**: A case intended for that lane cannot be selected or is always skipped there,
+      or the selected configuration exercises a different speculative path. Explicitly manual
+      cases and unsupported topology exclusions are allowed.
 - `L2-speculative-decoding#acceptance-metrics` [Default: SHOULD-FIX]
-    - **When**: Acceptance counters or a speculative benchmark comparison changes.
-    - **Check**: Identify tokens counted after truncation, rejection and padding. Match baseline and
-      candidate workload, model, NPU, topology and speculative length outside the variable under
-      test.
-    - **Fail if**: A counter misrepresents acceptance, a confounded comparison is attributed to the
-      PR, or the claim substitutes acceptance, latency or throughput for a different measured
-      metric.
+    - **When**: Acceptance accounting or a speculative benchmark comparison changes.
+    - **Check**: Trace numerator and denominator after truncation, rejection and padding.
+      Compare baseline and candidate workload, model, NPU, topology and speculative length.
+    - **Fail if**: Counters include invalid tokens or inconsistent units, or a comparison claims
+      an effect that its measured metric and differing conditions cannot establish. A declared
+      multi-variable comparison is valid when its conclusions respect those limits.
+
+## Evidence Interpretation
+
+Read supplied results without running tests. Attribute them to their recorded
+revision, selected draft method, graph mode and topology; unmatched or missing
+results leave runtime coverage unverified. A dispatch test must identify the
+selected implementation, and a default test must omit the setting it claims to
+cover. A prefix-cache regression needs evidence of an actual hit as well as an
+output or committed-state comparison. CPU mocks can establish indexing and
+control flow, but do not establish NPU numerical correctness, graph replay or
+transfer completion. Acceptance rate alone does not establish latency or
+throughput improvement. Record such remaining questions as coverage gaps.
