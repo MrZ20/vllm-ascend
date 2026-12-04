@@ -9,6 +9,7 @@ Touched domains: {{DOMAINS}}
 The domains are selected from changed file paths. Use them as hints, not as limits on the review.
 
 The following map lists available knowledge files and rule IDs.
+For repository layout and upstream integration points, see `context/architecture.md` in the knowledge base.
 
 {{KB_MAP}}
 

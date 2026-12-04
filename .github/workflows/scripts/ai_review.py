@@ -505,15 +505,20 @@ def render_template(template: str, values: dict) -> str:
     return re.sub(r"\{\{(\w+)\}\}", lambda match: str(values[match.group(1)]), template)
 
 
+def collect_kb_map(kb: Path) -> list[dict]:
+    """Index citable project rules for both the Actions and local review prompts."""
+    entries = []
+    for pattern in ("L0/*.md", "L1/*.md", "L2/*/checklist.md", "L2/*/lessons/*.md"):
+        for path in sorted(kb.glob(pattern)):
+            ids = re.findall(r"^-\s+`([\w-]+#\w[\w-]*)`", path.read_text(), re.M)
+            entries.append({"path": path.relative_to(kb).as_posix(), "rules": ids})
+    return entries
+
+
 def build_prompt(workspace: Path, request: dict) -> str:
     """Combine review rules, PR changes, prior findings and the user's comment."""
     kb = workspace / ".github/agent-review"
-    mapping = []
-    for path in sorted(kb.rglob("*.md")):
-        if path.name in ("instructions.md", "README.md", "prompt_template.md"):
-            continue
-        ids = re.findall(r"^-\s+`([\w-]+#\w[\w-]*)`", path.read_text(), re.M)
-        mapping.append(f"- {path.relative_to(kb)}: {', '.join(ids)}")
+    mapping = [f"- {entry['path']}: {', '.join(entry['rules'])}" for entry in collect_kb_map(kb)]
 
     previous_findings = []
     waived_findings = []
@@ -553,7 +558,7 @@ def build_prompt(workspace: Path, request: dict) -> str:
             "INSTRUCTIONS": (kb / "instructions.md").read_text(),
             "TRUSTED_ROOT": workspace,
             "KB_MAP": "\n".join(mapping),
-            "DOMAINS": ", ".join(request["domains"]) or "L1 only",
+            "DOMAINS": ", ".join(request["domains"]) or "L0 and L1",
             "PR_TITLE": request["title"],
             "PR_BODY": quote_reference(request["body"]),
             "BASE_SHA": request["state"]["base"],

@@ -8,7 +8,7 @@ Understand why the PR is needed, what it changes, and whether the changes work a
 
 Use the available tools to inspect relevant code, callers, tests, and Git history. Batch independent searches and reads when useful. Prefer local, version-matched upstream source.
 
-Read L1 for project-wide requirements. Consult relevant L2 rules and their exceptions as needed. AGENTS.md is a development guide for reference only. Review rules take precedence. Report important problems outside the knowledge base as well.
+Read L0 for general defects and L1 for project-wide requirements. Consult relevant L2 rules and their exceptions as needed. AGENTS.md is a development guide for reference only. Review rules take precedence. Report important problems outside the knowledge base as well.
 
 Report problems caused or made worse by the PR. An incomplete fix is relevant only if it fails to fix the behavior this PR is intended to fix.
 

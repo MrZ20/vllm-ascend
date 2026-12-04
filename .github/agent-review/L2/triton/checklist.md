@@ -1,64 +1,61 @@
-# Triton Operator Review Checklist
+# L2 Triton Operator Checklist
 
 Use the [Triton operator contribution guide](../../../../docs/source/developer_guide/contribution/triton_operators.md)
-when reviewing kernels, their public wrappers, callers and tests. Trace each
-finding to a changed line and a concrete input or execution path.
-For changes under `tests/ut/ops/`, apply these rules only to tests that
-exercise a Triton operator or its callers.
+for kernels, public wrappers, callers and tests. For changes under
+`tests/ut/ops/`, apply these checks only to tests exercising a Triton
+operator or its callers.
 
-- `L2-triton#dispatch-contract`: When a PR optimizes an existing kernel, prefer
-  a direct replacement across its supported inputs. If the PR adds a branch
-  to retain the old kernel for some inputs, ask what prevents one implementation
-  from serving both paths. If benchmarks show a regression on part of the
-  workload, ask the author to explain its cause and generalize the optimization.
-  To justify keeping both kernels, look for a concrete constraint or experiments
-  showing why a single implementation cannot reasonably cover both cases. Then
-  check that the routing predicate matches that constraint and that the evidence
-  covers representative inputs on both sides of the boundary.
-
-  Follow each changed dispatch branch into its
-  wrapper. For a valid input outside the fast path's supported dtype, shape or
-  layout, verify the documented fallback can consume the same input. Check
-  optional arguments, output allocation and mutations against the caller.
-  For a fused replacement, distinguish the caller's algorithm choice from
-  implementation eligibility and trace which existing implementation still runs.
-- `L2-triton#indexing`: Trace program IDs, tile indices and masks to each
-  load and store. Check tails, padding, sentinels and empty inputs where
-  supported. Verify stride units and the integer width of offset products
-  before pointer addition. If independent buffers share a grid sized by their
-  maximum length, derive the elements covered per program and verify each
-  mask when either buffer is longer.
-- `L2-triton#write-ownership`: For in-place or cache updates, identify which
-  program owns each destination and which readers need its previous value.
-  Check for overlapping stores, clobbered history or writes to padded slots
-  under the declared input and stream contract.
-- `L2-triton#numerics`: Compare reductions, casts and rounding points with
-  the reference for the changed path. For a data-movement output, check exact
-  values. For fused arithmetic, distinguish tests against an independent
-  reference from tests comparing two modes that share the same computation.
-- `L2-triton#specialization`: Trace changing token counts, strides, optional
-  pointers and launch options into the JIT signature. Identify which concrete
-  inputs can create distinct variants. Compare that analysis with reported
-  compilation counts during startup and serving. Where warmup is used, compare its
-  registered variants and wrapper calls with those used at runtime.
-- `L2-triton#performance-evidence`: Match each speedup claim to its baseline,
-  shapes, device and timing scope. Inspect the grid for the claimed workload
-  (for example, a token-only grid at single-token decode). Record missing
-  measurements in the review summary. A small grid or a possible compiler
-  optimization alone does not establish a regression.
-- `L2-triton#delivery-evidence`: For an operator contribution, use the guide
-  to check the operator document, production integration and tests. Within
-  each test suite, keep one file per operator, named `test_<operator>.py`
-  after the operator it exercises. When adding cases, extend that file.
-  Use test functions or parameters for scenarios such as tile sizing and tails.
-  Map the supported contract to representative test cases, including boundaries
-  and fallbacks. Identify the path each test exercises and what it asserts. Keep
-  CPU-runnable unit tests for host-side behavior such as dispatch and argument
-  handling. When an NPU end-to-end test exercises the same case and checks the
-  same behavior, trim duplicate CPU cases while retaining distinct assertions
-  and coverage of the supported range. A model smoke test that never checks
-  the operator's result cannot replace a focused accuracy assertion.
-  Identify the devices actually validated. Check the reported operator and
-  model accuracy and performance against their respective baselines.
-  Record missing runtime evidence in the summary, identifying the device,
-  path or comparison still unverified.
+- `L2-triton#dispatch-contract` [Default: MUST-FIX]
+    - **When**: A PR replaces a kernel, adds a fast path or changes a routing predicate.
+    - **Check**: Trace the caller's algorithm choice, implementation eligibility and fallback into
+      their wrappers. Match each path's dtype, shape, layout, optional arguments, output allocation
+      and mutations. For a split between old and new kernels, check the constraint or experiments
+      supporting the split and representative inputs on both sides. If benchmarks regress in part of
+      the range, check whether the cause and need for two implementations are established.
+    - **Fail if**: A supported input reaches an incompatible implementation, loses its fallback or
+      violates the caller contract. Treat a missing justification or measurement for a split
+      separately from a demonstrated dispatch failure.
+- `L2-triton#indexing` [Default: MUST-FIX]
+    - **When**: Launch dimensions, indexing, strides or masks change.
+    - **Check**: Derive each load and store from program IDs and tile indices. Include tails,
+      padding, sentinels and supported empty inputs. Check stride units and integer width before
+      pointer addition. For independent buffers sharing a grid sized by their maximum length, check
+      each mask for both relative lengths.
+    - **Fail if**: A supported shape or stride causes an invalid access or misses valid elements.
+- `L2-triton#write-ownership` [Default: MUST-FIX]
+    - **When**: An in-place update or cache write changes.
+    - **Check**: Identify the program owning each destination, readers of its old value and the
+      stream ordering under the declared input contract.
+    - **Fail if**: Stores overlap, clobber live history or write to padded slots.
+- `L2-triton#numerics` [Default: MUST-FIX]
+    - **When**: Data movement, a reduction, casts or fused arithmetic change.
+    - **Check**: Compare values and rounding points with an independent reference. For data movement
+      check exact values. Determine whether two tested modes share the computation under test.
+    - **Fail if**: A supported input returns incorrect values or exceeds the required tolerance.
+      Record missing independent accuracy evidence as a gap.
+- `L2-triton#specialization` [Default: SHOULD-FIX]
+    - **When**: A JIT signature, launch argument, dispatch choice or warmup path changes.
+    - **Check**: Trace token counts, strides, optional pointers and launch options to concrete
+      variants. Compare predicted variants with reported compilation counts. Match the chosen
+      component's warmup registration window, variants and wrapper to runtime.
+    - **Fail if**: A changing argument needlessly specializes the kernel or warmup misses a required
+      variant or uses a different compiled wrapper.
+- `L2-triton#performance-evidence` [Default: SHOULD-FIX]
+    - **When**: A change claims a speedup or regression.
+    - **Check**: Match the baseline, shapes, hardware and timing scope. Inspect the grid for the
+      measured workload, including single-token decode when relevant.
+    - **Fail if**: The reported comparison measures a different workload or confounds the claimed
+      effect. Record missing measurements as gaps. Grid size or possible compiler behavior alone
+      cannot establish a regression.
+- `L2-triton#delivery-evidence` [Default: SHOULD-FIX]
+    - **When**: A PR adds or changes a production operator, wrapper or its tests.
+    - **Check**: Match operator documentation, integration, accuracy and performance evidence to
+      supported devices, model baselines and representative boundaries/fallbacks. Follow each test
+      to its actual path and assertion. Within each suite, extend `test_<operator>.py` with
+      functions or parameters per scenario. Keep CPU tests for host dispatch and argument handling;
+      compare duplicate CPU/NPU cases for distinct behavior and assertions before suggesting
+      removal.
+    - **Fail if**: A required deliverable is absent, tests are split without following the
+      per-operator convention, or tests claiming coverage do not exercise and check the supported
+      behavior. A model smoke test alone does not establish operator accuracy. Record unverified
+      runtime comparisons with their device and path.

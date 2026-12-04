@@ -45,21 +45,25 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     rm -rf /var/cache/apt/* && \
     rm -rf /var/lib/apt/lists/*
 
-# Node.js 22 LTS (dsh is a Node application; keep the major pinned so a
-# upstream Node release cannot silently break the agent image)
-ARG NODE_MAJOR=22
+# dsh requires Node.js >=24.9.0.
+ARG NODE_MAJOR=24
 RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - && \
     apt-get install -y nodejs && \
     rm -rf /var/cache/apt/* && \
     rm -rf /var/lib/apt/lists/*
 
-# DeepSeek Harness CLI. Builds are manual and deliberate, so this installs
-# the current release; the version used lands in the build log via the
-# `dsh --version` smoke check below.
-RUN npm install -g "@deepseek-ai/dsh@next" && \
+# Pin the CLI version so rebuilding does not follow npm tag changes.
+ARG DSH_VERSION=0.2.2-rc.5
+RUN npm install -g "@deepseek-ai/dsh@${DSH_VERSION}" && \
     npm cache clean --force
 
-# Smoke check: fail the build early if the CLIs cannot start in this image.
-RUN dsh --version && gh --version
+# Tools for sandboxed shell commands and review context preparation.
+RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap ripgrep && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -m pip install --no-cache-dir tree-sitter==0.24.0 tree-sitter-python==0.23.6
+
+ARG DIFFT_VERSION=0.72.0
+RUN curl -fsSL "https://github.com/Wilfred/difftastic/releases/download/${DIFFT_VERSION}/difft-${DIFFT_VERSION}-$(uname -m)-unknown-linux-gnu.tar.gz" \
+      | tar -xz -C /usr/local/bin difft
 
 CMD ["/bin/bash"]

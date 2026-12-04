@@ -1078,6 +1078,9 @@ def test_agent_receives_review_context_at_pr_head_and_redacts_output(agent_reque
     assert head == agent_request["state"]["head"]
     for value in (head, agent_request["merge_base"], agent_request["state"]["base"]):
         assert value in prompt
+    assert "L0/general.md: general#runtime-crash" in prompt
+    assert "prompts/lead.md" not in prompt
+    assert "L2-ci#known-flaky" not in prompt
     assert f"> Title: {agent_request['title']}" in prompt
     assert "> ### What this PR does\n>\n> Handles both callers." in prompt
     assert agent_request["diff_stat"] in prompt and "first_change = 1" not in prompt
