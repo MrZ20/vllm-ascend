@@ -62,8 +62,12 @@ If you withdraw a documentation change, reply with the reason in the finding dis
 The first summary appears after inference and before the first review threads.
 The bot posts each round's new findings together in a single review. Later
 rounds update the same summary. Open findings are visible immediately.
-Resolved findings, waivers and round history are available in expandable
-tables. During a run or after a failure, the board shows a status message
+Resolved findings, waivers and round history normally appear in expandable
+tables. Long summaries switch to a compact view with open blockers first.
+The review threads retain the details. Keep the bot's comments intact so
+the next round can restore its history. If a required comment is missing,
+an allowlisted operator can start over with `/ai-review-restart`.
+During a run or after a failure, the board shows a status message
 and retains the last published review. The Actions artifact contains stage
 outputs. **Review passed** means no `MUST-FIX` remains open.
 
@@ -104,22 +108,19 @@ The review rules live in `.github/agent-review/` and follow the project's owners
 
 ```text
 .github/agent-review/
-├── allowlist.txt               # operators who can start reviews and use bot commands
-├── config.yaml                 # runtime limits and DSH/Serena settings
-├── prompts/                    # shared rules and four role contracts
-├── knowledge/                  # review knowledge base
-│   ├── domains.yaml            # coarse path-glob → domain registry (maintainers)
-│   ├── L0/general.md           # general defect and evidence criteria
-│   ├── L1/checklist.md         # cross-domain global rules (maintainers)
-│   ├── L2/<domain>/            # one directory per domain, owned by that
-│   │   └── checklist.md        #   domain's CODEOWNERS owners
-│   └── context/architecture.md # module map and inheritance contracts
-└── scripts/                    # CLI runner and unit tests
+├── prompts/               # shared rules and four role contracts
+├── context/architecture.md # module map and inheritance contracts
+├── L0/general.md          # general defect and evidence criteria
+├── allowlist.txt          # operators who can start reviews and use bot commands
+├── domains.yaml           # coarse path-glob → domain registry (maintainers)
+├── L1/checklist.md        # cross-domain global rules (maintainers)
+└── L2/<domain>/           # one directory per domain, owned by that
+    └── checklist.md       #   domain's CODEOWNERS owners
 ```
 
-- **Ownership is enforced by CODEOWNERS.** Each `knowledge/L2/<domain>/` directory gets one CODEOWNERS entry naming that domain's owners (later entries win over the `/.github` wildcard). Editing a domain's rules then requires those owners' approval — the same gate as editing the code itself.
+- **Ownership is enforced by CODEOWNERS.** Each `L2/<domain>/` directory gets one CODEOWNERS entry naming that domain's owners (later entries win over the `/.github` wildcard). Editing a domain's rules then requires those owners' approval — the same gate as editing the code itself.
 - **Updating rules** is an ordinary PR against the checklist file. Changes are effective for the next review round; there is no deployment step.
-- **Adding a domain** takes three steps: create `knowledge/L2/<domain>/checklist.md` with stable rule IDs (`L2-<domain>#slug`), add a coarse glob entry to `knowledge/domains.yaml`, append the CODEOWNERS entry. Keep domains coarse — per-file directories are explicitly avoided.
+- **Adding a domain** takes three steps: create `L2/<domain>/checklist.md` with stable rule IDs (`L2-<domain>#slug`), add a coarse glob entry to `domains.yaml`, append the CODEOWNERS entry. Keep domains coarse — per-file directories are explicitly avoided.
 - **Rule discipline**: rule IDs are stable API (findings cite them); every rule must be decidable from the diff and repository files (things needing test runs or hardware belong to human review); explicitly exclude what the agent should not report.
 
 During the gray release, maintainer feedback on the agent's inline comments (agree/disagree/corrections) is the main input for checklist iteration. Collect it and land checklist updates in small weekly batches rather than one change per finding.
@@ -129,7 +130,7 @@ During the gray release, maintainer feedback on the agent's inline comments (agr
 | Path | Role |
 |---|---|
 | `.github/workflows/ai_review.yml` | trigger orchestration (label / comment / push), gates, agent job on the self-hosted CPU pool |
-| `.github/agent-review/scripts/` | authorization, source collection, agent stages, publication, and unit tests (`cli.py` entry point) |
+| `.github/workflows/scripts/ai_review.py` | authorization, source collection, agent stages, publication and artifact files |
 | `.github/workflows/dockerfiles/Dockerfile.ai-review` | preinstalled agent image (Node + dsh CLI + uv/Serena/Pyright) |
 | `.github/workflows/_schedule_ai_review_image_build.yaml` | image build workflow (Dockerfile changes or manual dispatch) |
-| `.github/agent-review/` | runtime config (`config.yaml`), prompts, knowledge base, allowlist, domain registry, and runner scripts |
+| `.github/agent-review/` | instructions, knowledge base, allowlist, domain registry |
