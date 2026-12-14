@@ -48,7 +48,8 @@ Operators are listed in `allowlist.txt`.
   round finishes with no open `MUST-FIX` findings (`SHOULD-FIX` and `NIT` do not
   block), CI adds `ai-review-passed` and sets the `ai-review` commit status to
   `success`. Pushing new commits or removing `ai-review` clears
-  `ai-review-passed`. If the PR changes, closes, or loses the label while a run
+  `ai-review-passed`. Removing the label preserves the existing commit status.
+  If the PR changes, closes, or loses the label while a run
   is in progress, that round is discarded. Human approval is still required to
   merge.
 - **Multi-round discussions:** The summary comment links to finding threads, and
@@ -56,6 +57,9 @@ Operators are listed in `allowlist.txt`.
   Reply in a finding's thread or push a fix before requesting the next round.
   Each round reads each finding's full thread history, answers human replies
   posted after the bot's last reply, and resolves threads for fixed findings.
+- **Batch waivers:** Put `/ai-review-waive` on its own line, then write one
+  open ID and its reason per line. All entries are checked before posting.
+  Use `/ai-review-waive all <reason>` for a single shared reason.
 
 ## How CI runs a review
 
@@ -86,7 +90,12 @@ Each run goes through three stages using the `dsh` agent CLI:
   against the last published snapshot—using an exact diff when `pr_base` is
   unchanged, or comparing old/new PR patches plus base-branch changes after a
   rebase. If the prior snapshot is unavailable, CI falls back to reviewing the
-  full PR. The full PR diff stays available in every round.
+  full PR. Rule changes alone do not require a full review. If the source
+  revisions and PR text are unchanged and there is no pending reply or focus
+  note, the runner skips inference and preserves the round quota.
+- **Retries:** Transient Git fetches, GitHub reads and comment updates get
+  up to two retries. If creating a comment or draft thread loses its response,
+  the runner checks for the write before retrying.
 - **State and recovery:** The summary stores finding references, current status
   and round history. The bot restores descriptions and suggestions from its
   root review comments and the latest evidence from the corresponding replies.
@@ -107,6 +116,12 @@ days):
   Each stage also saves its rendered prompt, config, `events.jsonl` (including
   reasoning and tool calls), stderr, final answer, and native DSH session logs
   (such as `agents/lead/sessions/`).
+- **Usage:** `metrics.json` summarizes each agent's input, output, cache reads
+  and cache writes. Total tokens already include cache usage. Check
+  `tokens.complete` before comparing costs. Each stage writes `usage.json`.
+  In coordinated reviews, `agents/lead/subagents.json` includes child status,
+  steps, duration, tool calls and errors. Nested PTC calls and errors are
+  tracked separately from their outer `run_code` calls.
 - **Redaction and failure diagnostics:** Before upload, CI masks the literal
   gateway API key in all output files and drops symlinks pointing outside the
   run directory. Both redaction and upload still run when a review fails so

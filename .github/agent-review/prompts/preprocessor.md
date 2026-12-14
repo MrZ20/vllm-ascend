@@ -17,17 +17,15 @@ grading to the Reporter.
   language explaining what you scheduled or why you declined part or all of it.
   If declined and no other work remains, return `groups: []`.
 - **First review or unavailable history.** Cover every changed path in the PR.
-- **Follow-up.** Start from the last published review. Use the round diff, rule
-  changes, upstream revision change, and developer replies (each finding holds
-  its full `thread` history and new `pending_comments`) to decide what needs
-  rechecking. Inherit coverage only where prior assumptions still hold.
+- **Follow-up.** Start from the last published review. Use the round diff,
+  changes to the PR title or description, upstream revision changes and developer
+  replies to decide what needs rechecking. Each finding holds its full `thread`
+  history and new `pending_comments`. Inherit coverage only where prior
+  assumptions still hold.
 - **Rebase (`baseline_changed`).** Compare previous and current PR patches via
   `base.diff` and `heads.diff`. Use `baseline/changed_files.json` to spot
   changes to external dependencies and schedule a focused check when impact is
   unclear.
-- **Documentation.** If `comparison.doc_rule_changed` is true, schedule a
-  recheck for docs governed by `doc-quality`, `model-tutorial`, or
-  `feature-guide`.
 
 ## 2D Dynamic Grouping (Code × Rules)
 

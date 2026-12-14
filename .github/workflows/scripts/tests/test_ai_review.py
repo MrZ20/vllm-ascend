@@ -97,7 +97,7 @@ class FakeGitHub:
             "sender": {"login": actor, "type": "User"},
         }
 
-    def gh(self, endpoint, *args, payload=None):
+    def gh(self, endpoint, *args, payload=None, recover=None):
         """Emulate ai_review.gh() for REST and GraphQL endpoints."""
         method = args[args.index("--method") + 1] if "--method" in args else ("POST" if payload is not None else "GET")
         pr = self.pull["number"]
@@ -343,20 +343,65 @@ def test_post_comment_recovers_only_new_matching_bot_comment(monkeypatch, reply_
     ]
     posted = []
 
-    def lost_response(endpoint, *args, payload=None):
-        if payload:
-            posted.append(endpoint)
-            raise subprocess.CalledProcessError(1, "gh", stderr="HTTP 504")
-        return {"id": BOT_ID} if endpoint == "user" else [history]
+    def lost_response(cmd, **kwargs):
+        if kwargs.get("input"):
+            posted.append(cmd[2])
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 504")
+        result = {"id": BOT_ID} if cmd[2] == "user" else [history]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(result), "")
 
-    monkeypatch.setattr(ai, "gh", lost_response)
+    monkeypatch.setattr(subprocess, "run", lost_response)
+    monkeypatch.setattr(ai.time, "sleep", lambda _: None)
     monkeypatch.setattr(ai.time, "strftime", lambda *_: "2026-01-01T00:00:00Z")
+    with pytest.raises(RuntimeError, match="Cannot identify"):
+        ai.post_comment("repos/org/repo", 42, "same", reply_to=reply_to)
+
+    history.pop(1)
     with pytest.raises(subprocess.CalledProcessError):
         ai.post_comment("repos/org/repo", 42, "same", reply_to=reply_to)
+    assert len(posted) == 4
 
     history.append({**comment, "id": 101})
     assert ai.post_comment("repos/org/repo", 42, "same", reply_to=reply_to)["id"] == 101
-    assert len(posted) == 2
+    assert len(posted) == 5
+
+
+def test_draft_thread_recovered_without_duplicate(monkeypatch):
+    comment = {"id": "node", "body": "problem"}
+    thread = {"id": "thread", "comments": {"nodes": [comment]}}
+    draft = {"comments": {"nodes": [comment]}, "pullRequest": {"reviewThreads": {"nodes": [thread]}}}
+    requests = []
+
+    def respond(cmd, **kw):
+        query = json.loads(kw["input"])["query"]
+        requests.append(query.split("(", 1)[0])
+        if query.startswith("mutation"):
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"node": draft}}), "")
+
+    monkeypatch.setattr(subprocess, "run", respond)
+    monkeypatch.setattr(ai.time, "sleep", lambda _: None)
+    result = ai.review_mutation(
+        "addPullRequestReviewThread", "thread { id }", pullRequestReviewId="draft", body="problem"
+    )
+    assert result["thread"]["id"] == "thread"
+    assert requests == ["mutation", "query"]
+
+
+@pytest.mark.parametrize(("error", "attempts"), [("early EOF", 3), ("authentication failed", 1)])
+def test_git_fetch_retries_transient_failures(monkeypatch, error, attempts):
+    waits = []
+
+    def fail(cmd, **kw):
+        assert "private-token" not in str(cmd)
+        assert kw["env"]["GITCODE_AUTH"] == "private-token"
+        return subprocess.CompletedProcess(cmd, 1, "", error)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    monkeypatch.setattr(ai.time, "sleep", waits.append)
+    with pytest.raises(subprocess.CalledProcessError):
+        ai.git_fetch(".", "origin", "main", auth="private-token")
+    assert waits == list(range(1, attempts))
 
 
 def test_parse_allowlist_and_command_feedback(env_gh):
@@ -562,11 +607,12 @@ def test_authorize_synchronize_and_unlabeled(env_gh):
     assert ai.authorize("repos/org/repo", fake.pr_event("unlabeled"), ws) is None
     assert ai.AI_REVIEW_PASSED_LABEL in fake.label_names
 
-    # Removing ai-review clears passed label and marks commit status error.
+    # Removing ai-review clears the label but preserves the published commit status.
+    fake.statuses.append((HEAD_SHA, "success"))
     fake.set_labels(ai.AI_REVIEW_PASSED_LABEL)
     assert ai.authorize("repos/org/repo", fake.pr_event("unlabeled"), ws) is None
     assert fake.label_names == set()
-    assert fake.statuses == [(HEAD_SHA, "error")]
+    assert fake.statuses == [(HEAD_SHA, "success")]
 
 
 def test_authorize_labeled_permissions_guide_and_quota_reset(env_gh):
@@ -626,38 +672,31 @@ def test_authorize_review_and_restart_commands(env_gh):
     assert "Queued (restart)" in fake.issue_comments[restart["comment"]["id"]]["body"]
 
 
+def seed_open_findings(fake):
+    fake.set_labels(ai.AI_REVIEW_LABEL)
+    findings = []
+    for i in (1, 2):
+        root = fake.add_pull_comment(ai.FINDING_MARKER, login="ai-bot", user_id=BOT_ID, user_type="Bot")
+        findings.append(
+            {
+                "id": f"F{i:03d}",
+                "path": f"file{i}.py",
+                "line": i,
+                "severity": "MUST-FIX",
+                "rule": "general#bug",
+                "title": f"Bug {i}",
+                "status": "open",
+                "comment_id": root["id"],
+                "thread_id": f"T{i}",
+                "url": root["html_url"],
+            }
+        )
+    seed_summary(fake, findings)
+
+
 def test_authorize_waive_same_head_and_cross_commit(env_gh):
     fake, ws = env_gh
-    fake.set_labels(ai.AI_REVIEW_LABEL)
-    root1 = fake.add_pull_comment(f"{ai.FINDING_MARKER}\nF001", login="ai-bot", user_id=BOT_ID, user_type="Bot")
-    root2 = fake.add_pull_comment(f"{ai.FINDING_MARKER}\nF002", login="ai-bot", user_id=BOT_ID, user_type="Bot")
-    findings = [
-        {
-            "id": "F001",
-            "path": "a.py",
-            "line": 1,
-            "severity": "MUST-FIX",
-            "rule": "general#bug",
-            "title": "Bug 1",
-            "status": "open",
-            "comment_id": root1["id"],
-            "thread_id": "T1",
-            "url": root1["html_url"],
-        },
-        {
-            "id": "F002",
-            "path": "b.py",
-            "line": 2,
-            "severity": "MUST-FIX",
-            "rule": "general#bug",
-            "title": "Bug 2",
-            "status": "open",
-            "comment_id": root2["id"],
-            "thread_id": "T2",
-            "url": root2["html_url"],
-        },
-    ]
-    seed_summary(fake, findings, head=HEAD_SHA)
+    seed_open_findings(fake)
 
     # Missing reason rejected.
     no_reason = fake.command_event("/ai-review-waive F001", actor="author")
@@ -685,6 +724,64 @@ def test_authorize_waive_same_head_and_cross_commit(env_gh):
     assert all(len(c["body"].encode("utf-16-le")) // 2 < 65536 for c in threads)
     assert ai.AI_REVIEW_PASSED_LABEL in fake.label_names
     assert fake.statuses == [(HEAD_SHA, "success")]
+
+
+def test_batch_waiver_validates_all_rows_before_writing(env_gh):
+    fake, ws = env_gh
+    seed_open_findings(fake)
+    for invalid in ("F001 duplicate", "F002", "all invalid", "F003 missing"):
+        event = fake.command_event(f"/ai-review-waive\nF001 valid\n{invalid}")
+        ai.authorize("repos/org/repo", event, ws)
+        assert "Waiver rejected" in fake.issue_comments[event["comment"]["id"]]["body"]
+    assert len(fake.pull_comments) == 2
+    assert not fake.resolved_threads and not fake.statuses
+
+
+def test_unchanged_pr_preserves_history_and_quota_without_inference(tmp_path, monkeypatch, env_gh):
+    fake, ws = env_gh
+    fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
+    sid, _ = seed_summary(fake, head=HEAD_SHA)
+    _, before, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
+    cmd = fake.add_issue_comment("/ai-review")
+    request = {"pr": 42, "command": "/ai-review", "argument": "", "actor": "author", "comment_id": cmd["id"]}
+    comparison = dict(strategy="unchanged", pr_head_changed=False, upstream_changed=False, pr_text_changed=False)
+    monkeypatch.setattr(ai, "collect_context", lambda *a: {"comparison": comparison, "review": {"title": "PR"}})
+    monkeypatch.setattr(ai, "run_agent", lambda *a, **k: pytest.fail("unexpected model call"))
+    ai.review("repos/org/repo", request, {}, ws, tmp_path)
+
+    assert ai.load_state("repos/org/repo", 42, BOT_ID)[:2] == (sid, before)
+    assert "Quota unchanged" in fake.issue_comments[cmd["id"]]["body"]
+    assert "Reviewing" not in fake.issue_comments[sid]["body"]
+    metrics = json.loads((tmp_path / "metrics.json").read_text())
+    assert metrics["tokens"]["total"] == 0 and metrics["tokens"]["complete"]
+    assert metrics["agents"] == {}
+
+
+@pytest.mark.parametrize("drift", ["none", "push", "unlabeled", "closed"])
+def test_batch_waiver_tracks_individual_reasons_and_rechecks_gate(env_gh, monkeypatch, drift):
+    fake, ws = env_gh
+    seed_open_findings(fake)
+    save_summary = ai.save_summary
+
+    def save_then_change_pr(*args):
+        save_summary(*args)
+        if drift == "push":
+            fake.pull["head"]["sha"] = HEAD_SHA_2
+        elif drift == "unlabeled":
+            fake.set_labels()
+        elif drift == "closed":
+            fake.pull["state"] = "closed"
+
+    monkeypatch.setattr(ai, "save_summary", save_then_change_pr)
+    event = fake.command_event("/ai-review-waive\r\nF002 second reason\r\nF001 first reason")
+    ai.authorize("repos/org/repo", event, ws)
+    _, state, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
+    assert [f["evidence"] for f in state["findings"]] == ["first reason", "second reason"]
+    assert state["round_history"][-1]["waived"] == ["F001", "F002"]
+    assert state["budget_used"] == 1
+    assert fake.resolved_threads == ["T1", "T2"]
+    assert fake.statuses == ([(HEAD_SHA, "success")] if drift == "none" else [])
+    assert (ai.AI_REVIEW_PASSED_LABEL in fake.label_names) == (drift == "none")
 
 
 def test_authorize_clean_removes_only_ai_comments(env_gh):
@@ -750,19 +847,10 @@ def test_required_review_paths():
         {"path": "src/b.py", "status": "R100", "old_path": "src/old.py", "domains": ["core"]},
         {"path": "docs/guide.md", "status": "M", "domains": ["doc-quality"]},
     ]
-    assert ai.required_review_paths(pr_files, None, [], False) == ["docs/guide.md", "src/a.py", "src/b.py"]
-    assert ai.required_review_paths(pr_files, [{"path": "src/a.py", "status": "M"}], [], False) == ["src/a.py"]
-    assert ai.required_review_paths(pr_files, [{"path": "src/old.py", "status": "M"}], [], False) == ["src/b.py"]
-    assert ai.required_review_paths(pr_files, [], [".github/agent-review/L2/core/checklist.md"], False) == [
-        "src/a.py",
-        "src/b.py",
-    ]
-    assert ai.required_review_paths(pr_files, [], [".github/agent-review/L0/general.md"], False) == [
-        "docs/guide.md",
-        "src/a.py",
-        "src/b.py",
-    ]
-    assert ai.required_review_paths(pr_files, [], [], True) == ["docs/guide.md"]
+    assert ai.required_review_paths(pr_files, None) == ["docs/guide.md", "src/a.py", "src/b.py"]
+    assert ai.required_review_paths(pr_files, [{"path": "src/a.py", "status": "M"}]) == ["src/a.py"]
+    assert ai.required_review_paths(pr_files, [{"path": "src/old.py", "status": "M"}]) == ["src/b.py"]
+    assert ai.required_review_paths(pr_files, []) == []
 
 
 def test_collect_context_strategies_and_rule_diffs(tmp_path, monkeypatch, env_gh):
@@ -771,12 +859,13 @@ def test_collect_context_strategies_and_rule_diffs(tmp_path, monkeypatch, env_gh
     monkeypatch.setattr(ai, "write_structural_diff", lambda r, o, n, dst: dst.write_text("stub structural diff\n"))
     monkeypatch.setattr(ai, "extract_python_symbols", lambda r, files, o, n, gaps: [])
     orig_git = ai.git
+    orig_fetch = ai.git_fetch
 
-    def local_git(target, *args):
+    def local_fetch(target, *args):
         remapped = [str(upstream) if a == "https://github.com/vllm-project/vllm.git" else a for a in args]
-        return orig_git(target, *remapped)
+        return orig_fetch(target, *remapped)
 
-    monkeypatch.setattr(ai, "git", local_git)
+    monkeypatch.setattr(ai, "git_fetch", local_fetch)
 
     git_run(repo, "checkout", "-b", "pr-branch", base_sha)
     head1 = write_and_commit(repo, {"src/app.py": "def calc(x):\n    return x + 2\n", "src/extra.py": "X = 1\n"}, "r1")
@@ -812,6 +901,14 @@ def test_collect_context_strategies_and_rule_diffs(tmp_path, monkeypatch, env_gh
     assert m2["comparison"]["strategy"] == "unchanged"
     assert m2["comparison"]["exact_round_delta_available"] is True
     assert m2["required_paths"] == []
+    quiet = {"operator_note": None, "required_finding_ids": []}
+    assert ai.can_skip_round(m2, quiet)
+    assert not ai.can_skip_round(m2, quiet | {"operator_note": {"body": "focus"}})
+    assert not ai.can_skip_round(m2, quiet | {"required_finding_ids": ["F001"]})
+    different_text = {**m1["snapshots"]["current"], "pr_text": "changed"}
+    edited = run_collect("edited", base_sha, head1, state_r1 | {"last_review": {"snapshot": different_text}})
+    assert not ai.can_skip_round(edited, quiet)
+    assert edited["required_paths"] == []
 
     # 3. Direct round (new commit on same pr_base) + KB rule change
     git_run(repo, "checkout", "pr-branch")
@@ -821,8 +918,7 @@ def test_collect_context_strategies_and_rule_diffs(tmp_path, monkeypatch, env_gh
     write_and_commit(repo, {".github/agent-review/L2/core/checklist.md": "- `L2-core#check`: Updated.\n"}, "kb update")
     m3 = run_collect("direct", base_sha, head2, state_r1)
     assert m3["comparison"]["strategy"] == "direct"
-    assert m3["comparison"]["changed_rule_files"] == [".github/agent-review/L2/core/checklist.md"]
-    assert m3["required_paths"] == ["src/app.py", "src/extra.py"]
+    assert m3["required_paths"] == ["src/app.py"]
 
     # 4. Baseline changed (rebased onto newer main, dropping src/extra.py)
     new_base = write_and_commit(repo, {"README.md": "main moved\n"}, "main advance")
@@ -888,7 +984,7 @@ def test_diff_artifacts_structural_and_symbols(tmp_path):
 
 def test_run_agent_archives_and_streams_progress(tmp_path, monkeypatch, capsys, env_gh):
     tool = tmp_path / "dsh"
-    stage = tmp_path / "run" / "lead"
+    stage = tmp_path / "run" / "agents" / "lead"
     tool.write_text(
         f"#!{sys.executable}\n"
         "import json, pathlib, sys, time\n"
@@ -900,24 +996,35 @@ def test_run_agent_archives_and_streams_progress(tmp_path, monkeypatch, capsys, 
         "lead_s.parent.mkdir(parents=True)\n"
         "child_s.parent.mkdir(parents=True)\n"
         "def emit(obj): print(json.dumps(obj), flush=True)\n"
+        "usage = dict(inputTokens=12, outputTokens=6, cacheReadTokens=8, cacheWriteTokens=3, totalTokens=29)\n"
+        "chunk = {'chunk': {'type': 'usage', 'usage': usage}}\n"
         "emit({'type': 'status', 'phase': 'step_start', 'step': 1})\n"
         "emit({'type': 'tool_call', 'tool': 'read', 'input': {'file_path': str(stage.parent / 'lead.json')}})\n"
+        "emit({'type': 'tool_result', 'status': 'error'})\n"
+        "emit({'type': 'status', 'phase': 'step_end', 'step': 1, 'usage': usage})\n"
         "emit({'type': 'status', 'phase': 'step_start', 'step': 2})\n"
         "emit({'type': 'tool_call', 'tool': 'subagent', 'input': {'name': 'reviewer-1', 'description': 'Review A'}})\n"
         "emit({'type': 'tool_call', 'tool': 'wait_agent', 'input': {'timeout_ms': 60000}})\n"
         "lead_s.write_text(json.dumps({'type': 'session', 'id': 'session-main'}) + '\\n')\n"
         "with child_s.open('w') as fh:\n"
         "    for rec in [\n"
-        "        {'type': 'session', 'origin': 'subagent'},\n"
+        "        {'type': 'session', 'origin': 'subagent', 'createdAt': 1000},\n"
         "        {'type': 'subagent/descriptor', 'data': {'label': 'Review A'}},\n"
         "        {'type': 'step/start', 'data': {'step': 5}},\n"
+        "        {'type': 'assistant/attempt', 'data': {'stream': [chunk, chunk]}},\n"
+        "        {'type': 'assistant/message', 'data': {'usage': usage, 'stream': [chunk]}},\n"
         "        {'type': 'tool/call', 'data': {'name': 'bash'}},\n"
+        "        {'type': 'tool/result', 'data': {'message': {'isError': True}}},\n"
+        "        {'type': 'tool/ptc-dispatch-start', 'data': {'name': 'grep'}},\n"
+        "        {'type': 'tool/ptc-dispatch', 'data': {'isError': True}},\n"
         "    ]:\n"
         "        fh.write(json.dumps(rec) + '\\n')\n"
         "time.sleep(0.12)\n"
         "with child_s.open('a') as fh:\n"
         "    fh.write(json.dumps({'type': 'step/start', 'data': {'step': 8}}) + '\\n')\n"
-        "    fh.write(json.dumps({'type': 'turn/end', 'data': {'turn': 1}}) + '\\n')\n"
+        "    fh.write(json.dumps({'type': 'assistant/message', 'data': {'usage': usage}}) + '\\n')\n"
+        "    fh.write(json.dumps({'type': 'turn/end', 'time': 3567, 'data': {'reason': {'kind': 'completed'}}}))\n"
+        "emit({'type': 'status', 'phase': 'step_end', 'step': 2, 'usage': usage})\n"
         "time.sleep(0.08)\n"
         "emit({'type': 'final', 'reason': {'kind': 'completed'}, 'text': 'All done.'})\n"
         "print('diag info', file=sys.stderr)\n"
@@ -942,6 +1049,48 @@ def test_run_agent_archives_and_streams_progress(tmp_path, monkeypatch, capsys, 
     assert "✓ reviewer-1 done (8 steps)" in out
     assert "completed (2 steps)" in out
     assert "::endgroup::" in out
+
+    lead = json.loads((stage / "usage.json").read_text())
+    assert lead["tool_calls"] == {"read": 1, "subagent": 1, "wait_agent": 1}
+    assert lead["tool_errors"] == 1
+    (child,) = json.loads((stage / "subagents.json").read_text())
+    assert (child["name"], child["status"], child["duration_seconds"], child["steps"]) == (
+        "reviewer-1",
+        "completed",
+        2.567,
+        2,
+    )
+    assert child["tool_calls"] == {"bash": 1} and child["tool_errors"] == 1
+    assert child["ptc_tools"] == {"grep": 1} and child["ptc_errors"] == 1
+    # Two messages plus one retried attempt. Its repeated stream sample counts only once.
+    assert child["tokens"] == dict(input=36, output=18, cache_read=24, cache_write=9, total=87, complete=True)
+    for role in ("preprocessor", "reporter"):
+        (stage.parent / role).mkdir()
+        ai.dump_json(stage.parent / role / "usage.json", lead)
+    metrics = ai.agent_metrics(tmp_path / "run", "coordinated", 1)
+    assert metrics["tokens"] == dict(input=108, output=54, cache_read=72, cache_write=27, total=261, complete=True)
+    assert not ai.agent_metrics(tmp_path / "run", "coordinated", 2)["tokens"]["complete"]
+
+
+def test_usage_reports_missing_steps_and_separates_direct_ptc(tmp_path, monkeypatch, env_gh):
+    stage = tmp_path / "agents" / "lead"
+    session = stage / "sessions" / "session.v4.jsonl"
+    session.parent.mkdir(parents=True)
+    session.write_text(json.dumps({"type": "tool/ptc-dispatch-start", "data": {"name": "find_symbol"}}) + "\n")
+    events = [
+        {"type": "status", "phase": "step_end", "step": 1, "usage": dict(inputTokens=7, outputTokens=2, totalTokens=9)},
+        {"type": "tool_call", "tool": "run_code"},
+        {"type": "status", "phase": "step_end", "step": 2},
+        {"type": "final", "reason": {"kind": "completed"}, "text": "OK"},
+    ]
+    tool = tmp_path / "dsh"
+    tool.write_text(f"#!{sys.executable}\n" + "".join(f"print({json.dumps(e)!r})\n" for e in events))
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    ai.run_agent(stage, "prompt", "high")
+    direct = ai.agent_metrics(tmp_path, "direct")["agents"]["reviewer-1"]
+    assert direct["tokens"] == dict(input=7, output=2, cache_read=0, cache_write=0, total=9, complete=False)
+    assert direct["ptc_tools"] == {"find_symbol": 1} and direct["tool_calls"] == {"run_code": 1}
 
 
 @pytest.mark.parametrize(
@@ -1381,6 +1530,7 @@ def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh
         (ctx / "pr").mkdir(parents=True, exist_ok=True)
         (ctx / "pr/raw.diff").write_text("diff --git a/a.py b/a.py\n+++ b/a.py\n@@ -1 +1 @@\n+x = 1\n")
         return {
+            "comparison": {"strategy": "initial"},
             "snapshots": {"current": {"knowledge_base_revision": KB_SHA, "pr_head": pull["head"]["sha"]}},
             "knowledge_base": {"path": str(ws / ".github/agent-review"), "rule_index": []},
             "code": {"pr": {"raw_diff": "pr/raw.diff", "changed_files": [{"path": "a.py", "status": "M"}]}},
@@ -1468,7 +1618,14 @@ def test_review_discards_when_pr_changed_before_publish(tmp_path, monkeypatch, e
         return {"summary": "- Done.", "findings": [], "updates": [], "responses": []}
 
     monkeypatch.setattr(
-        ai, "collect_context", lambda *a: {"snapshots": {"current": {}}, "code": {"pr": {}}, "repository": {}}
+        ai,
+        "collect_context",
+        lambda *a: {
+            "comparison": {"strategy": "initial"},
+            "snapshots": {"current": {}},
+            "code": {"pr": {}},
+            "repository": {},
+        },
     )
     monkeypatch.setattr(ai, "run_preprocessor", lambda m, o: {"groups": []})
     monkeypatch.setattr(ai, "run_reviewers", lambda m, p, o: ("empty", []))

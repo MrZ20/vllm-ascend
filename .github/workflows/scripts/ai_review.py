@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import fnmatch
+import hashlib
 import json
 import os
 import select
@@ -52,32 +53,70 @@ DOC_RULE_DIRS = {
 # =========================================================================================
 
 
-def transient_failure(stderr):
-    return re.search(r"HTTP 50[0234]\b|timed? out|timeout|connection reset|\bEOF\b", stderr or "", re.I)
-
-
-def gh(endpoint, *args, payload=None):
-    """Retry reads and PATCH requests. Other writes are safe to repeat only before connecting."""
+def gh(endpoint, *args, payload=None, recover=None):
+    """Retry reads and PATCH. Reconcile an uncertain comment creation before sending it again."""
     command = ["gh", "api", endpoint, *args]
     if payload is not None:
         command.extend(["--input", "-"])
     body = json.dumps(payload) if payload is not None else None
     method = args[args.index("--method") + 1] if "--method" in args else ("GET" if payload is None else "POST")
+    safe = method in ("GET", "PATCH") or (endpoint == "graphql" and payload["query"].startswith("query"))
+
     for attempt in range(3):
         response = subprocess.run(command, input=body, text=True, capture_output=True)
         if not response.returncode:
             return json.loads(response.stdout) if response.stdout.strip() else None
 
         stderr = response.stderr
-        before_send = re.search(r"dial tcp|no such host|connection refused|TLS handshake timeout", stderr, re.I)
-        if attempt == 2 or not (before_send or (method in ("GET", "PATCH") and transient_failure(stderr))):
-            print(stderr, file=sys.stderr, end="")
-            response.check_returncode()
-        time.sleep(attempt + 1)
+        status = re.search(r"HTTP (\d{3})\b", stderr)
+        before_send = not status and re.search(
+            r"dial tcp|no such host|connection refused|TLS handshake timeout", stderr, re.I
+        )
+        if not before_send:
+            if not (safe or recover):
+                break
+            if status:
+                if status[1] not in ("408", "429", "500", "502", "503", "504"):
+                    break
+            elif not re.search(r"timed? out|timeout|connection reset|\bEOF\b", stderr, re.I):
+                break
+
+        if attempt < 2:
+            time.sleep(attempt + 1)
+        if recover and not before_send:
+            existing = recover()
+            if existing is not None:
+                return existing
+
+    print(response.stderr, file=sys.stderr, end="")
+    response.check_returncode()
 
 
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True)
+
+
+def git_fetch(repo, *args, auth=None):
+    """Retry transient network failures only. Keep private credentials out of the command line."""
+    command = ["git", "-C", str(repo)]
+    env = None
+    if auth:
+        command.append("--config-env=http.extraHeader=GITCODE_AUTH")
+        env = {**os.environ, "GITCODE_AUTH": auth}
+
+    for attempt in range(3):
+        response = subprocess.run([*command, "fetch", *args], env=env, stderr=subprocess.PIPE, text=True)
+        if not response.returncode:
+            return
+        if attempt == 2 or not re.search(
+            r"could not resolve host|failed to connect|connection (?:reset|timed out)|operation timed out|"
+            r"early EOF|unexpected disconnect|returned error: (?:429|5[0-9]{2})",
+            response.stderr,
+            re.I,
+        ):
+            print(response.stderr, file=sys.stderr, end="")
+            response.check_returncode()
+        time.sleep(attempt + 1)
 
 
 def dump_json(path, value):
@@ -120,13 +159,8 @@ def post_comment(repo, pr, body, *, reply_to=None):
         endpoint += f"/{reply_to}/replies"
 
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    try:
-        return gh(endpoint, payload={"body": body})
-    except subprocess.CalledProcessError as exc:
-        if not transient_failure(exc.stderr):
-            raise
 
-        # GitHub timestamps have second precision. A same-second match is ambiguous.
+    def recover():
         bot_id = gh("user")["id"]
         matches = [
             comment
@@ -134,17 +168,48 @@ def post_comment(repo, pr, body, *, reply_to=None):
             if (comment["user"] or {}).get("id") == bot_id
             and comment.get("in_reply_to_id") == reply_to
             and comment["body"] == body
-            and comment["created_at"] > started
+            and comment["created_at"] >= started
         ]
-        if len(matches) != 1:
-            raise
+        if not matches:
+            return None
+        # GitHub timestamps have second precision. Do not resend or adopt an ambiguous match.
+        if len(matches) != 1 or matches[0]["created_at"] == started:
+            raise RuntimeError("Cannot identify the newly created review comment")
         return matches[0]
+
+    return gh(endpoint, payload={"body": body}, recover=recover)
+
+
+def find_draft_thread(review_id, body):
+    """Only one thread is added at a time to our pending review."""
+    query = """query($id: ID!) {
+      node(id: $id) { ... on PullRequestReview {
+        comments(last: 1) { nodes { id body } }
+        pullRequest { reviewThreads(last: 100) { nodes {
+          id comments(first: 1) { nodes { id fullDatabaseId url body } }
+        } } }
+      } }
+    }"""
+    draft = gh("graphql", payload={"query": query, "variables": {"id": review_id}})["data"]["node"]
+    comments = draft["comments"]["nodes"]
+    if not comments or comments[0]["body"] != body:
+        return None
+    for thread in draft["pullRequest"]["reviewThreads"]["nodes"]:
+        roots = thread["comments"]["nodes"]
+        if roots and roots[0]["id"] == comments[0]["id"]:
+            return {"data": {"addPullRequestReviewThread": {"thread": thread}}}
+    raise RuntimeError("The draft comment exists but its thread could not be identified")
 
 
 def review_mutation(name, fields, **values):
     input_type = name[0].upper() + name[1:] + "Input"
     query = f"mutation($input: {input_type}!) {{ {name}(input: $input) {{ {fields} }} }}"
-    return gh("graphql", payload={"query": query, "variables": {"input": values}})["data"][name]
+
+    def recover():
+        return find_draft_thread(values["pullRequestReviewId"], values["body"])
+
+    check = recover if name == "addPullRequestReviewThread" else None
+    return gh("graphql", payload={"query": query, "variables": {"input": values}}, recover=check)["data"][name]
 
 
 def command_feedback(repo, comment_id, level, title, detail, *, focus=None, summary_title=None, summary=None):
@@ -425,21 +490,52 @@ def publish_gate(repo, pr, state):
 # =========================================================================================
 
 
-def waive_findings(repo, pr, current_head, comment_url, state, summary_id, selector, reason, actor):
-    """Waive matching open findings, resolve their threads and update the board; gate only the reviewed head."""
-    selected = [f for f in state["findings"] if f["status"] == "open" and selector in ("all", f["id"])]
-    if not summary_id or not selected:
-        return False
+def waiver_targets(text, findings):
+    """Validate the entire batch before writing. An inline selector may have a multiline reason."""
+    args = text.removeprefix("/ai-review-waive").lstrip(" \t")
+    batch = args.startswith(("\r", "\n"))
+    opened = {f["id"] for f in findings if f["status"] == "open"}
+    targets = {}
+    rows = args.splitlines() if batch else [args]
+    for row in rows:
+        parts = row.strip().split(maxsplit=1)
+        if not parts:
+            continue
+        if len(parts) != 2:
+            raise ValueError("Each finding needs an ID and a reason.")
+        selector, reason = parts
+        if selector == "all":
+            if batch:
+                raise ValueError("Use `/ai-review-waive all <reason>` on its own.")
+            targets = dict.fromkeys(opened, reason)
+        elif selector not in opened or selector in targets:
+            raise ValueError(f"Expected a distinct open finding ID, got `{selector}`.")
+        else:
+            targets[selector] = reason
+    if not targets:
+        raise ValueError("Provide an open finding ID or `all` and a reason.")
+    return targets
+
+
+def waive_findings(repo, pr, comment_url, state, summary_id, targets, actor):
+    """Post the validated reasons and record the batch as one manual update."""
     before = {f["id"]: f["status"] for f in state["findings"]}
-    for f in selected:
+    for f in state["findings"]:
+        if f["id"] not in targets:
+            continue
+        reason = targets[f["id"]]
         reply_to_finding(repo, pr, f, f"**Waived by `{actor}`**\n\n{reason}", evidence=reason)
         review_mutation("resolveReviewThread", "thread { id }", threadId=f["thread_id"])
         f.update(status="waived", evidence=reason, waived_by=actor)
+
     round_changes(state, before, f"After R{state['round_total']} (manual)", comment_url)
     save_summary(repo, pr, state, summary_id)
-    if current_head == state["head"]:
+
+    # A push or label removal can happen while posting the replies.
+    latest = gh(f"{repo}/pulls/{pr}")
+    enabled = any(label["name"] == AI_REVIEW_LABEL for label in latest["labels"])
+    if latest["state"] == "open" and enabled and latest["head"]["sha"] == state["head"]:
         publish_gate(repo, pr, state)
-    return True
 
 
 def clean_review_comments(repo, pr, labels, bot_id):
@@ -483,12 +579,14 @@ def startup_guide(pull, actor):
         "| `/ai-review` *(optional `<focus>`)* | **Run the next round.** `<focus>` is optional — "
         "add a note to focus on a file or question (e.g. `/ai-review check error handling`). "
         "| Author / Allowlist |\n"
-        "| `/ai-review-waive <ID> <reason>` | **Waive open finding(s)** (use `all` for all); "
-        "**reason is required** (e.g. `/ai-review-waive F001 intentional`). | Author / Allowlist |\n"
+        "| `/ai-review-waive <ID> <reason>` | **Waive an open finding.** Use `all` for a shared reason. "
+        "| Author / Allowlist |\n"
         "| `/ai-review-restart` *(optional `<focus>`)* | **Start over from Round 1**, "
         "ignoring prior rounds. | Allowlist only |\n"
         "| `/ai-review-clean` | **Delete all AI review comments** and reset state on this PR. "
         "| Allowlist only |\n\n"
+        "For separate reasons, put `/ai-review-waive` on its own line followed by one ID and reason per line.\n\n"
+        "```text\n/ai-review-waive\nF001 The caller validates inputs.\nF004 This version is unsupported.\n```\n\n"
         f"- **Allowlist:** See [allowlisted operators]({allowlist_url}).\n"
         "- **Round quota:** Re-applying `ai-review` resets the quota without running a new round.\n"
         "</details>"
@@ -540,13 +638,9 @@ def authorize(repo, event, workspace):
         return
     labels = {label["name"] for label in pull["labels"]}
     enabled = AI_REVIEW_LABEL in labels
-    if command == "synchronize":
-        remove_labels(repo, pr, labels, AI_REVIEW_PASSED_LABEL)
-        return
-    if command == "unlabeled":
-        if not enabled:
+    if command in ("synchronize", "unlabeled"):
+        if command == "synchronize" or not enabled:
             remove_labels(repo, pr, labels, AI_REVIEW_PASSED_LABEL)
-            commit_status(repo, pull["head"]["sha"], "error")
         return
 
     listed = actor in parse_allowlist((workspace / ".github/agent-review/allowlist.txt").read_text())
@@ -588,27 +682,18 @@ def authorize(repo, event, workspace):
         return
 
     if command == "/ai-review-waive":
-        selector, _, reason = argument.partition(" ")
-        reason = reason.strip()
-        if not reason:
-            command_feedback(
-                repo, comment["id"], "WARNING", "Waiver rejected", "Provide a finding ID or `all` and a reason."
-            )
+        summary_id, state, _ = load_state(repo, pr, gh("user")["id"])
+        try:
+            targets = waiver_targets(comment["body"].strip(), state["findings"])
+        except ValueError as exc:
+            command_feedback(repo, comment["id"], "WARNING", "Waiver rejected", str(exc))
             return
-        bot_id = gh("user")["id"]
-        summary_id, state, _ = load_state(repo, pr, bot_id)
-        if waive_findings(
-            repo, pr, pull["head"]["sha"], comment["html_url"], state, summary_id, selector, reason, actor
-        ):
-            command_feedback(
-                repo,
-                comment["id"],
-                "TIP",
-                f"Waiver applied to `{selector}`",
-                f"[View summary]({project_url()}/pull/{pr}#issuecomment-{summary_id})",
-            )
-        else:
-            command_feedback(repo, comment["id"], "WARNING", "Waiver rejected", "No matching open finding to waive.")
+
+        waive_findings(repo, pr, comment["html_url"], state, summary_id, targets, actor)
+        title = f"Waiver applied to `{next(iter(targets))}`" if len(targets) == 1 else f"Waived {len(targets)} findings"
+        command_feedback(
+            repo, comment["id"], "TIP", title, f"[View summary]({project_url()}/pull/{pr}#issuecomment-{summary_id})"
+        )
         return
 
     if command == "/ai-review-restart":
@@ -866,28 +951,21 @@ def have_previous_commit(repo, sha):
     cmd = ["git", "-C", repo]
     if subprocess.run([*cmd, "cat-file", "-e", f"{sha}^{{commit}}"], stderr=subprocess.DEVNULL).returncode == 0:
         return True
-    return subprocess.run([*cmd, "fetch", "--no-tags", "origin", sha]).returncode == 0
+    try:
+        git_fetch(repo, "--no-tags", "origin", sha)
+    except subprocess.CalledProcessError:
+        return False
+    return True
 
 
-def required_review_paths(pr_files, round_files, changed_rule_files, doc_rule_changed):
-    """Select the minimum current PR paths to review. The preprocessor can assign additional paths."""
-    all_paths = sorted(entry["path"] for entry in pr_files)
+def required_review_paths(pr_files, round_files):
+    """Only PR changes determine mandatory paths. The planner can expand this scope."""
     if round_files is None:
-        return all_paths
-    rules = [path.removeprefix(".github/agent-review/") for path in changed_rule_files]
-    if any(rule == "domains.yaml" or rule.startswith(("L0/", "L1/", "prompts/")) for rule in rules):
-        return all_paths
+        return sorted(entry["path"] for entry in pr_files)
 
-    domains = {rule.split("/")[1] for rule in rules if rule.startswith("L2/")}
-    if doc_rule_changed:
-        domains.update(DOC_RULE_DIRS)
     touched = {entry["path"] for entry in round_files}
     touched.update(entry["old_path"] for entry in round_files if entry["status"].startswith("R"))
-    return sorted(
-        entry["path"]
-        for entry in pr_files
-        if entry["path"] in touched or entry.get("old_path") in touched or domains.intersection(entry["domains"])
-    )
+    return sorted(entry["path"] for entry in pr_files if entry["path"] in touched or entry.get("old_path") in touched)
 
 
 def read_upstream_pin(repo: Path, commit: str, pin_file: str) -> str | None:
@@ -919,7 +997,7 @@ def checkout_upstream(
         return True
     try:
         git(sources, "init", "-q", str(target))
-        git(target, "fetch", "--depth=1", "https://github.com/vllm-project/vllm.git", sha)
+        git_fetch(target, "--depth=1", "https://github.com/vllm-project/vllm.git", sha)
         git(target, "checkout", "--detach", "FETCH_HEAD")
         return True
     except subprocess.CalledProcessError:
@@ -981,20 +1059,7 @@ def fetch_documentation_rules(sources, kb):
     git(sources, "init", "-q", "--bare", str(doc_repo))
     credentials = f"{os.environ['DOC_QUALITY_USERNAME']}:{os.environ['DOC_QUALITY_TOKEN']}"
     auth = "Authorization: Basic " + base64.b64encode(credentials.encode()).decode()
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            doc_repo,
-            "--config-env=http.extraHeader=GITCODE_AUTH",
-            "fetch",
-            "--depth=1",
-            "https://gitcode.com/ascend-ci/doc-quality.git",
-            DOC_RULE_REVISION,
-        ],
-        env={**os.environ, "GITCODE_AUTH": auth},
-        check=True,
-    )
+    git_fetch(doc_repo, "--depth=1", "https://gitcode.com/ascend-ci/doc-quality.git", DOC_RULE_REVISION, auth=auth)
     for domain, source in DOC_RULE_DIRS.items():
         destination = kb / "L2" / domain / "upstream"
         destination.mkdir(parents=True, exist_ok=True)
@@ -1018,7 +1083,7 @@ def collect_context(repo: Path, output: Path, sources: Path, pull: dict, state: 
     dump_json(data / "interactions.json", interactions)
 
     repo_base, pr_head = pull["base"]["sha"], pull["head"]["sha"]
-    git(repo, "fetch", "--no-tags", "origin", repo_base, pr_head)
+    git_fetch(repo, "--no-tags", "origin", repo_base, pr_head)
     pr_base = git(repo, "merge-base", repo_base, pr_head).strip()
 
     head_root = sources / "head"
@@ -1059,6 +1124,7 @@ def collect_context(repo: Path, output: Path, sources: Path, pull: dict, state: 
         "pr_head": pr_head,
         "head_tree": git(repo, "rev-parse", f"{pr_head}^{{tree}}").strip(),
         "upstream": upstream_sha,
+        "pr_text": hashlib.sha256(f"{pull['title']}\n{pull['body'] or ''}".encode()).hexdigest(),
         "knowledge_base_revision": git(repo, "rev-parse", "HEAD").strip(),
         "doc_rule_revision": DOC_RULE_REVISION,
     }
@@ -1071,16 +1137,7 @@ def collect_context(repo: Path, output: Path, sources: Path, pull: dict, state: 
     if previous:
         for key in ("repo_base", "pr_base", "pr_head", "head_tree", "upstream"):
             comparison[key + "_changed"] = previous[key] != current[key]
-        comparison["doc_rule_changed"] = previous["doc_rule_revision"] != DOC_RULE_REVISION
-
-        old_kb, new_kb = previous["knowledge_base_revision"], current["knowledge_base_revision"]
-        rule_files = []
-        if old_kb != new_kb:
-            parts = ("domains.yaml", "L0", "L1", "L2", "context", "prompts")
-            paths = ["AGENTS.md"] + [f".github/agent-review/{part}" for part in parts]
-            changes = git(repo, "diff", "--name-only", "--no-renames", "-z", old_kb, new_kb, "--", *paths)
-            rule_files = changes.split("\0")[:-1]
-        comparison["changed_rule_files"] = rule_files
+        comparison["pr_text_changed"] = previous.get("pr_text") != current["pr_text"]
 
     if previous and have_previous_commit(repo, previous["pr_head"]):
         old_head, old_base = previous["pr_head"], previous["pr_base"]
@@ -1102,12 +1159,7 @@ def collect_context(repo: Path, output: Path, sources: Path, pull: dict, state: 
         comparison["strategy"] = "unavailable"
         gaps.append("Previous Git history or snapshot unavailable; use the complete PR diff.")
 
-    required_paths = required_review_paths(
-        pr["changed_files"],
-        round_files,
-        comparison.get("changed_rule_files", []),
-        comparison.get("doc_rule_changed", False),
-    )
+    required_paths = required_review_paths(pr["changed_files"], round_files)
 
     domains = {name for entry in pr["changed_files"] for name in entry["domains"]}
     history_paths = [f["path"] for f in interactions["findings"] if f["status"] != "waived" or f["pending_comments"]]
@@ -1186,77 +1238,200 @@ def format_tool_call(tool, args, run_dir):
     return tool
 
 
-def poll_subagents(sessions_dir, children, names, stage_name, started, next_report):
-    """Incrementally read child DSH sessions, reporting completions and periodic progress."""
-    if not sessions_dir.exists():
-        return next_report
-    for path in sorted(sessions_dir.rglob("session.v4.jsonl")):
-        info = children.setdefault(
-            path,
-            {
-                "offset": 0,
-                "buf": b"",
-                "is_subagent": None,
-                "label": "",
-                "step": 0,
-                "tool": "",
-                "done": False,
-                "reported": False,
-            },
-        )
-        if info["is_subagent"] is False:
-            continue
-        with path.open("rb") as fh:
-            fh.seek(info["offset"])
-            chunk = fh.read()
-        if chunk:
-            info["offset"] += len(chunk)
-            info["buf"] += chunk
-            while b"\n" in info["buf"]:
-                raw, info["buf"] = info["buf"].split(b"\n", 1)
-                if not raw.strip():
-                    continue
-                ev = json.loads(raw.decode("utf-8", errors="replace"))
-                kind = ev.get("type")
-                data = ev.get("data") or {}
-                if kind == "session":
-                    info["is_subagent"] = ev.get("origin") == "subagent"
-                    if not info["is_subagent"]:
-                        break
-                elif kind == "subagent/descriptor":
-                    info["label"] = data.get("label", "")
-                elif kind == "turn/start":
-                    info["done"] = False
-                    info["reported"] = False
-                elif kind == "step/start":
-                    info["step"] = data.get("step", info["step"])
-                elif kind == "tool/call":
-                    info["tool"] = data.get("name", info["tool"])
-                elif kind == "turn/end":
-                    info["done"] = True
-        # A child session can appear before its parent's subagent event reaches stdout.
-        label = info["label"]
-        info["name"] = names.get(label) or label[:24] or path.parent.name[:8]
-        if info["is_subagent"] and info["done"] and not info["reported"]:
-            info["reported"] = True
-            name = info["name"]
-            print(f"[{stage_name} {format_elapsed(started)}] ✓ {name} done ({info['step']} steps)", flush=True)
+# A retried attempt may store usage only in the last usage chunk of its stream.
+def _attempt_usage(data: dict) -> dict | None:
+    if data.get("usage") is not None:
+        return data["usage"]
+    for record in reversed(data.get("stream") or []):
+        chunk = record.get("chunk", {})
+        if chunk.get("type") == "usage":
+            return chunk.get("usage")
+    return None
 
-    now = time.monotonic()
-    subagents = [c for c in children.values() if c["is_subagent"]]
-    if subagents and now >= next_report:
-        running = sorted((c for c in subagents if not c["done"]), key=lambda c: c["name"])
-        if running:
-            done_count = len(subagents) - len(running)
-            parts = [
-                f"{c['name']}: step {c['step']} ({c['tool']})" if c["tool"] else f"{c['name']}: step {c['step']}"
-                for c in running
-            ]
-            print(
-                f"[{stage_name} {format_elapsed(started)}] ({done_count}/{len(subagents)} done) {' | '.join(parts)}",
-                flush=True,
-            )
-        return now + SUBAGENT_REPORT_INTERVAL
+
+class _Usage:
+    """Count disjoint DSH usage buckets. Missing steps are unknown, never free."""
+
+    def __init__(self) -> None:
+        self.tokens: Counter[str] = Counter()
+        self.complete = True
+        self.tools: Counter[str] = Counter()
+        self.tool_errors = 0
+        self.ptc_tools: Counter[str] = Counter()
+        self.ptc_errors = 0
+
+    def add(self, usage: dict | None) -> None:
+        if not isinstance(usage, dict):
+            self.complete = False
+            return
+        # DSH omits zero cache buckets. Its total already includes cache reads and writes.
+        for key, source in (
+            ("input", "inputTokens"),
+            ("output", "outputTokens"),
+            ("cache_read", "cacheReadTokens"),
+            ("cache_write", "cacheWriteTokens"),
+            ("total", "totalTokens"),
+        ):
+            value = usage.get(source, 0 if key.startswith("cache_") else None)
+            if isinstance(value, int):
+                self.tokens[key] += value
+            else:
+                self.complete = False
+
+    def ptc(self, kind: str, data: dict) -> None:
+        # A nested tool error can also fail its enclosing run_code. Keep the counts separate.
+        if kind == "tool/ptc-dispatch-start":
+            self.ptc_tools[data["name"]] += 1
+        elif kind == "tool/ptc-dispatch":
+            self.ptc_errors += int(bool(data.get("isError")))
+
+    def summary(self) -> dict:
+        return {
+            "tokens": {**self.tokens, "complete": self.complete and bool(self.tokens)},
+            "tool_calls": dict(self.tools),
+            "tool_errors": self.tool_errors,
+            "ptc_calls": self.ptc_tools.total(),
+            "ptc_tools": dict(self.ptc_tools),
+            "ptc_errors": self.ptc_errors,
+        }
+
+
+def agent_metrics(output: Path, mode: str, groups: int = 0) -> dict:
+    """Aggregate top-level and child sessions once. Preserve partial usage when a log is missing."""
+    root = output / "agents"
+    agents = {}
+    complete = True
+    totals: Counter[str] = Counter()
+    for stage in ("preprocessor", "lead", "reporter"):
+        if mode == "empty" and not (root / stage / "events.jsonl").exists():
+            continue
+        role = "reviewer-1" if stage == "lead" and mode == "direct" else stage
+        try:
+            agents[role] = json.loads((root / stage / "usage.json").read_text())
+        except (OSError, ValueError) as exc:
+            print(f"Usage statistics incomplete: {exc}", file=sys.stderr)
+            complete = False
+
+    if mode == "coordinated":
+        try:
+            children = json.loads((root / "lead/subagents.json").read_text())
+            complete &= len(children) == groups and groups > 0
+            for child in children:
+                name = child["name"]
+                agents[name if name not in agents else child["session_id"]] = child
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"Child statistics incomplete: {exc}", file=sys.stderr)
+            complete = False
+
+    for row in agents.values():
+        tokens = row["tokens"]
+        complete &= tokens["complete"]
+        totals.update({k: v for k, v in tokens.items() if k != "complete"})
+    if not agents and mode == "empty":
+        totals.update(input=0, output=0, cache_read=0, cache_write=0, total=0)
+    return {"tokens": {**totals, "complete": complete and bool(totals)}, "agents": agents}
+
+
+class _Subagent:
+    """Observe a DSH v4 child session without controlling its execution."""
+
+    def __init__(self) -> None:
+        self.offset = 0
+        self.is_child: bool | None = None
+        self.label = ""
+        self.started = self.updated = 0
+        self.status = "running"
+        self.steps = self.step = 0
+        self.tool = ""
+        self.usage = _Usage()
+        self.awaiting_message = self.reported = False
+
+    def read(self, path: Path, *, final: bool) -> None:
+        if self.is_child is False:
+            return
+        with path.open("rb") as stream:
+            stream.seek(self.offset)
+            for line in stream:
+                if not final and not line.endswith(b"\n"):
+                    break  # DSH is appending this record. Read it again on the next poll.
+                self.offset += len(line)
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    self.usage.complete = False
+                    continue
+                kind, data = event.get("type"), event.get("data") or {}
+                if kind == "session":
+                    self.is_child = event.get("origin") == "subagent"
+                    if not self.is_child:
+                        return
+                    self.started = self.updated = event.get("createdAt", 0)
+                self.updated = event.get("time", self.updated)
+                if kind == "subagent/descriptor":
+                    self.label = data["label"]
+                elif kind == "turn/start":
+                    self.status = "running"
+                    self.reported = False
+                elif kind == "step/start":
+                    self.steps += 1
+                    self.step = data.get("step", self.steps)
+                    if self.awaiting_message:
+                        self.usage.complete = False
+                    self.awaiting_message = True
+                elif kind in ("assistant/attempt", "assistant/message"):
+                    self.usage.add(_attempt_usage(data))
+                    if kind == "assistant/message":
+                        self.awaiting_message = False
+                elif kind == "tool/call":
+                    self.tool = data["name"]
+                    self.usage.tools[self.tool] += 1
+                elif kind == "tool/result" and event.get("surfaceOp", "append") == "append":
+                    self.usage.tool_errors += int(bool(data.get("error") or data.get("message", {}).get("isError")))
+                elif kind in ("tool/ptc-dispatch-start", "tool/ptc-dispatch"):
+                    self.usage.ptc(kind, data)
+                elif kind == "turn/end":
+                    self.status = (data.get("reason") or {}).get("kind", "unknown")
+
+    def summary(self, name: str, session_id: str) -> dict:
+        if self.awaiting_message or self.status == "running":
+            self.usage.complete = False
+        return {
+            "name": name,
+            "session_id": session_id,
+            "status": "incomplete" if self.status == "running" else self.status,
+            "duration_seconds": (self.updated - self.started) / 1000,
+            "steps": self.steps,
+            **self.usage.summary(),
+        }
+
+
+def poll_subagents(sessions_dir, children, names, stage_name, started, next_report, *, final=False):
+    """Read only new child records. Resolve names again if the parent dispatch event arrived late."""
+    running, summaries = [], []
+    for path in sorted(sessions_dir.rglob("session.v4.jsonl")):
+        child = children.setdefault(path, _Subagent())
+        child.read(path, final=final)
+        if not child.is_child:
+            continue
+        name = names.get(child.label) or child.label[:24] or path.parent.name[:8]
+        if final:
+            summaries.append(child.summary(name, path.parent.name))
+        if child.status == "running":
+            running.append(f"{name}: step {child.step}" + (f" ({child.tool})" if child.tool else ""))
+        elif not child.reported:
+            child.reported = True
+            print(f"[{stage_name} {format_elapsed(started)}] ✓ {name} done ({child.step} steps)", flush=True)
+
+    if final:
+        dump_json(sessions_dir.parent / "subagents.json", summaries)
+    elif running and time.monotonic() >= next_report:
+        count = sum(bool(c.is_child) for c in children.values())
+        print(
+            f"[{stage_name} {format_elapsed(started)}] ({count - len(running)}/{count} done) "
+            + " | ".join(sorted(running)),
+            flush=True,
+        )
+        return time.monotonic() + SUBAGENT_REPORT_INTERVAL
     return next_report
 
 
@@ -1558,14 +1733,17 @@ def run_agent(
     step = 0
     last_line = ""
     subagent_names = {}
-    children: dict[Path, dict] = {}
+    children: dict[Path, _Subagent] = {}
+    usage = _Usage()
+    status = "incomplete"
+    open_step = False
     next_poll = started + SUBAGENT_POLL_INTERVAL
     next_report = started + SUBAGENT_REPORT_INTERVAL
     sessions_dir = stage / "sessions"
     display_root = log_root or stage.parent
 
     def handle_line(raw_line):
-        nonlocal step, last_line
+        nonlocal step, last_line, status, open_step
         line = raw_line.decode("utf-8", errors="replace")
         if not line.strip():
             return
@@ -1573,12 +1751,24 @@ def run_agent(
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
+            usage.complete = False
             return
         kind = event.get("type")
         if kind == "status" and event.get("phase") in ("step_start", "step_end"):
             step = event.get("step", step)
+            if event["phase"] == "step_start":
+                if open_step:
+                    usage.complete = False
+                open_step = True
+            else:
+                # DSH's headless step_end already sums all attempts for this step.
+                usage.add(event.get("usage"))
+                open_step = False
+        elif kind == "tool_result":
+            usage.tool_errors += int(event.get("status") == "error" or bool(event.get("error")))
         elif kind == "tool_call":
             tool = event.get("tool", "")
+            usage.tools[tool] += 1
             args = event.get("input") or {}
             if tool == "subagent" and isinstance(args, dict) and args.get("description") and args.get("name"):
                 subagent_names[args["description"]] = args["name"]
@@ -1587,6 +1777,7 @@ def run_agent(
             print(f"[{stage.name} {format_elapsed(started)}] {prefix}{summary}", flush=True)
         elif kind == "final":
             reason = (event.get("reason") or {}).get("kind", "finished")
+            status = reason
             steps = f" ({step} steps)" if step else ""
             print(f"[{stage.name} {format_elapsed(started)}] {reason}{steps}", flush=True)
 
@@ -1620,11 +1811,28 @@ def run_agent(
                 stdout_file.write(buf)
                 stdout_file.flush()
                 handle_line(buf)
-            if max_reviewers:
-                poll_subagents(sessions_dir, children, subagent_names, stage.name, started, float("inf"))
             proc.stdout.close()
             returncode = proc.wait()
     finally:
+        try:
+            if max_reviewers:
+                poll_subagents(sessions_dir, children, subagent_names, stage.name, started, next_report, final=True)
+            elif usage.tools["run_code"]:
+                # Direct PTC reviewers have no child. Headless events omit nested dispatches.
+                for path in sessions_dir.rglob("session.v4.jsonl"):
+                    with path.open("rb") as stream:
+                        for raw in stream:
+                            if b'"tool/ptc-dispatch' in raw:
+                                event = json.loads(raw)
+                                usage.ptc(event["type"], event["data"])
+            if open_step or status == "incomplete":
+                usage.complete = False
+            dump_json(
+                stage / "usage.json",
+                dict(usage.summary(), status=status, steps=step, duration_seconds=round(time.monotonic() - started, 3)),
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"Could not save usage: {exc}", file=sys.stderr)
         print("::endgroup::", flush=True)
 
     if returncode:
@@ -2409,10 +2617,35 @@ def publish_round(repo, pull, state, summary_id, comment_url, result, manifest, 
 # =========================================================================================
 
 
+def can_skip_round(manifest, interactions):
+    """Only reuse a published review when its source, PR text and discussions are still current."""
+    comparison = manifest["comparison"]
+    return (
+        comparison["strategy"] == "unchanged"
+        and not comparison["pr_head_changed"]
+        and not comparison["upstream_changed"]
+        and not comparison["pr_text_changed"]
+        and not interactions["operator_note"]
+        and not interactions["required_finding_ids"]
+    )
+
+
 def run_stages(repo, comment_id, pr_head, run_link, manifest, interactions, output):
     """Plan the round, acknowledge focus, run the review and archive the result and stage timings."""
     t0 = time.monotonic()
-    plan = run_preprocessor(manifest, output)
+    skip = can_skip_round(manifest, interactions)
+    if skip:
+        plan = {
+            "groups": [],
+            "pr_intent": manifest["review"]["title"],
+            "round_context": "No new review needed",
+            "inherited_scope": "The previous review covers this unchanged PR.",
+        }
+        plan_path = output / "agents/preprocessor/plan.json"
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+        dump_json(plan_path, plan)
+    else:
+        plan = run_preprocessor(manifest, output)
     if interactions.get("operator_note"):
         command_feedback(
             repo,
@@ -2423,7 +2656,7 @@ def run_stages(repo, comment_id, pr_head, run_link, manifest, interactions, outp
             focus=plan["focus_reply"],
         )
     t1 = time.monotonic()
-    mode, notes = run_reviewers(manifest, plan, output)
+    mode, notes = ("empty", []) if skip else run_reviewers(manifest, plan, output)
     t2 = time.monotonic()
     result = run_reporter(manifest, plan, notes, interactions, output)
     dump_json(output / "result.json", result)
@@ -2435,6 +2668,7 @@ def run_stages(repo, comment_id, pr_head, run_link, manifest, interactions, outp
             "tool_mode": tool_mode,
             "code_search": code_search,
             "groups": len(notes),
+            **agent_metrics(output, mode, len(notes)),
             "duration_seconds": {
                 "preprocessor": round(t1 - t0, 1),
                 "lead_and_reviewers": round(t2 - t1, 1),
@@ -2442,7 +2676,7 @@ def run_stages(repo, comment_id, pr_head, run_link, manifest, interactions, outp
             },
         },
     )
-    return result
+    return None if skip else result
 
 
 def review(repo, request, event, workspace, output):
@@ -2495,7 +2729,6 @@ def review(repo, request, event, workspace, output):
         manifest = collect_context(workspace, output, sources, pull, state, interactions)
 
         result = run_stages(repo, comment_id, pr_head, run_link, manifest, interactions, output)
-        result["elapsed"] = round(time.monotonic() - started)
 
         latest = gh(f"{repo}/pulls/{pr}")
         if (
@@ -2520,6 +2753,23 @@ def review(repo, request, event, workspace, output):
             )
             return
 
+        if result is None:
+            # Clear the running banner without changing the review snapshot, history or quota.
+            publication = output / "publication"
+            publication.mkdir(exist_ok=True)
+            save_summary(repo, pr, state, summary_id, artifact=publication / "summary.json")
+            publish_gate(repo, pr, state)
+            dump_json(output / "state.json", state)
+            command_feedback(
+                repo,
+                comment_id,
+                "NOTE",
+                "No new review needed",
+                f"Quota unchanged · [View summary]({pr_url}#issuecomment-{summary_id}) · {run_link}",
+            )
+            return
+
+        result["elapsed"] = round(time.monotonic() - started)
         comment_url = request.get("comment_url") or f"{pr_url}#issuecomment-{comment_id}"
         summary_id = publish_round(repo, pull, state, summary_id, comment_url, result, manifest, interactions, output)
         publish_gate(repo, pr, state)

@@ -78,9 +78,19 @@ outputs. **Review passed** means no `MUST-FIX` remains open.
 | PR author or allowlisted operator comments `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Immediately waive one or all open finding IDs (reason required), resolve their threads and update the summary and gate without running AI. |
 | Allowlisted operator comments `/ai-review-restart [focus note]` | Ignore prior state, run a fresh full review from Round 1 and publish a new summary comment. |
 | Allowlisted operator comments `/ai-review-clean` | Remove all AI review comments and threads on this PR and clear `ai-review-passed`. |
-| Someone removes `ai-review` | Remove `ai-review-passed` and reset commit status. |
+| Someone removes `ai-review` | Remove `ai-review-passed` and preserve the existing commit status and history. |
 | No `MUST-FIX` remains open | Apply `ai-review-passed` and set commit status to `success`. |
 | Round quota exhausted (15 rounds) | An allowlisted reviewer can remove and reapply `ai-review` to reset the quota without running AI or losing existing findings. |
+
+A plain `/ai-review` skips inference and preserves the quota when the source revisions and PR text are unchanged and there are no pending replies. Add a focus note to request another check.
+
+To waive several open findings with different reasons, put the command on its own line. The bot validates all IDs and reasons before posting any replies.
+
+```text
+/ai-review-waive
+F001 The caller already checks this condition.
+F004 This version is outside the supported range.
+```
 
 Waived IDs stay archived in the PR summary after a push. Before reporting a new problem, the agent consults the waiver list to avoid repeating a behavior and impact the reviewer already accepted. A distinct defect or an impact outside the waiver can receive a new ID, even on the same line.
 
